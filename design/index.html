@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SCREEN · Windows 工具界面设计</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#171717;background:#ededed;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}header{height:76px;background:white;border-bottom:1px solid #ccc;display:flex;align-items:center;justify-content:space-between;padding:0 5vw}header div,.actions,nav{display:flex;align-items:center;gap:10px}header strong{font-size:23px;letter-spacing:2px}header small{border-left:1px solid #ccc;padding-left:14px;color:#555}main{max-width:1240px;margin:35px auto;padding:0 28px}nav{margin-bottom:16px;flex-wrap:wrap}button,select{font:inherit;cursor:pointer;background:white;border:1px solid #aaa;color:#111;border-radius:5px;padding:6px 13px}button:focus-visible,select:focus-visible{outline:3px double #111;outline-offset:3px}button:hover{background:#e6e6e6}button.active,.primary{background:#171717;color:white;border-color:#171717}.primary:hover{background:#333}.surface{background:#fff;border:1px solid #aaa;box-shadow:0 12px 36px #0001;border-radius:9px;overflow:hidden}.bar{padding:10px 22px;border-bottom:1px solid #d4d4d4;background:#f7f7f7;display:flex;align-items:center;justify-content:space-between;font-size:13px;color:#484848}.layout{display:grid;grid-template-columns:minmax(0,1fr) 335px}.paper{position:relative;min-height:475px;padding:40px clamp(24px,4vw,60px);overflow:hidden}.paper h1{font:normal clamp(36px,4.3vw,66px)/1.02 Georgia,serif;letter-spacing:-.055em;margin:10px 0 22px}.paper p{font:20px/1.52 Georgia,"Microsoft YaHei",serif;margin:19px 0}.by{font:12px/1.6 Consolas,monospace;color:#555;letter-spacing:.06em}.contact{font:13px/1.6 Consolas,monospace;border-top:1px solid #ccc;padding-top:12px}.frame{pointer-events:none;position:absolute;border:2px solid white;outline:1px solid #111;box-shadow:inset 0 0 0 1px #111}.frame button{position:absolute;pointer-events:auto;touch-action:none;padding:0}.grip{top:-24px;left:-3px;height:23px;font:12px/1 Consolas,monospace;background:#161616;color:white;border:0;border-radius:4px 4px 0 0;min-width:78px;cursor:move}.grip:hover{background:#333}.size{right:-5px;bottom:-5px;width:12px;height:12px;background:white;border:2px solid black;border-radius:0;cursor:nwse-resize}.corner{position:absolute;top:-4px;left:-4px;width:7px;height:7px;background:white;border:1px solid black}.shade{position:absolute;background:#111;pointer-events:none}.panel{border-left:1px solid #ccc;background:#fafafa;padding:24px;display:flex;flex-direction:column;gap:12px}.panel h2{font-size:20px;margin:0}.panel h3{font-size:12px;color:#555;margin:8px 0 0}.panel p{margin:0}.panel .result{font-size:19px;line-height:1.7}.panel .actions{margin-top:auto;flex-wrap:wrap;padding-top:12px}.foot{padding:12px 20px;border-top:1px solid #ccc;font-size:13px;color:#444;min-height:45px}button:disabled{opacity:.45;cursor:default}[hidden]{display:none!important}@media(max-width:800px){main{padding:0 12px;margin-top:18px}.layout{grid-template-columns:1fr}.panel{border-left:none;border-top:1px solid #ccc}.paper{min-height:420px}.bar{gap:10px}.paper p{font-size:17px}header small{display:none}}
+</style>
+<header><div><img src="logo.svg" width="38" height="38" alt=""><strong>SCREEN</strong><small>截图与离线翻译</small></div><span>Windows 界面原型</span></header>
+<main><nav aria-label="预览模式"><button data-mode="read">悬浮阅读</button><button data-mode="part">局部截图</button><button data-mode="full">全屏截图</button><button data-mode="mask">手动遮盖</button></nav>
+<div class="surface"><div class="bar"><span>文章预览</span><span>示例桌面</span></div><div class="layout">
+<article class="paper" id="paper"><div class="by">FIELD NOTES &nbsp; / &nbsp; DESIGN</div><h1 id="title"></h1><div class="by">M. LIN &nbsp; · &nbsp; 4 MIN READ</div><p id="first"></p><p id="second"></p><div class="contact">Contact &nbsp; reader@example.com</div>
+<div class="frame" id="frame"><i class="corner"></i><button class="grip" id="grip" aria-label="移动取景框，支持方向键">⠿ 移动</button><button class="size" id="size" aria-label="调整选区大小，支持方向键"></button></div></article>
+<aside class="panel"><h2 id="heading"></h2><select id="direction" aria-label="翻译方向"><option>英语 → 中文</option><option>中文 → 英语</option></select><h3 id="sourceLabel">原文</h3><p id="original"></p><h3 id="resultLabel">译文</h3><p class="result" id="result"></p><div class="actions" id="actions"></div></aside></div><div class="foot" id="status" role="status"></div></div></main>
+<script>
+const el=id=>document.getElementById(id);
+const paper=el('paper'),frame=el('frame'),dir=el('direction');
+const samples=[
+ ['The quiet page','A good reading tool makes room for the text. The page stays still, and the reader decides what deserves a closer look.','Moving a frame should feel as light as moving your eye from one paragraph to the next.'],
+ ['安静的书页','好的阅读工具会给文字留出空间。页面保持安静，由读者决定哪里值得细看。','移动取景框，应该像把目光从一段文字移到下一段一样轻松。']
+];
+const labels={read:'悬浮阅读',part:'局部截图',full:'全屏截图',mask:'手动遮盖'};
+let mode='read',box,drag=null,masks=[],draft;
+function textPage(){const a=samples[dir.selectedIndex];['title','first','second'].forEach((id,i)=>el(id).textContent=a[i]);}
+function bounds(e){return {x:e.offsetLeft,y:e.offsetTop,w:e.offsetWidth,h:e.offsetHeight};}
+function paint(e,b){Object.assign(e.style,{left:b.x+'px',top:b.y+'px',width:b.w+'px',height:b.h+'px'});}
+function fit(b){let w=Math.min(paper.clientWidth,Math.max(18,b.w)),h=Math.min(paper.clientHeight,Math.max(18,b.h));return {w,h,x:Math.max(0,Math.min(paper.clientWidth-w,b.x)),y:Math.max(0,Math.min(paper.clientHeight-h,b.y))};}
+function resetBox(){let b=bounds(el('first'));box=fit({x:b.x-8,y:b.y-5,w:b.w+16,h:b.h+10});paint(frame,box);}
+function action(label,fn,primary=false){const b=document.createElement('button');b.textContent=label;b.className=primary?'primary':'';b.onclick=fn;el('actions').append(b);return b;}
+function refresh(){const read=mode==='read',mask=mode==='mask';
+ document.querySelectorAll('nav button').forEach(b=>{b.classList.toggle('active',b.dataset.mode===mode);b.setAttribute('aria-pressed',b.dataset.mode===mode)});
+ el('heading').textContent=labels[mode];dir.hidden=!read;frame.hidden=mask;el('grip').hidden=el('size').hidden=mode==='full';
+ el('sourceLabel').hidden=el('resultLabel').hidden=!read;el('actions').replaceChildren();
+ let hits=[1,2].filter(i=>{let b=bounds(el(i===1?'first':'second'));return box.y<b.y+b.h&&box.y+box.h>b.y&&box.x<b.x+b.w&&box.x+box.w>b.x});
+ el('original').textContent=read?hits.map(i=>samples[dir.selectedIndex][i]).join(' '):mask?'在文章上拖出实心矩形，可重复遮盖多处。':'当前选区 '+Math.round(box.w)+' × '+Math.round(box.h)+' px';
+ el('result').textContent=read?hits.map(i=>samples[1-dir.selectedIndex][i]).join(' ')||'框内未选中示例段落。':mask?'已添加 '+masks.length+' 处遮盖':'';
+ if(read){for(const [label,id] of [['复制原文','original'],['复制译文','result']])action(label,async()=>{try{await navigator.clipboard.writeText(el(id).textContent);el('status').textContent='已'+label}catch{el('status').textContent='浏览器未允许写入剪贴板，可选中文字手动复制。'}},id==='result').disabled=!hits.length;}
+ else if(mask){action('撤销遮盖',()=>{masks.pop()?.remove();refresh()}).disabled=!masks.length;}
+ else action('取词翻译',()=>setMode('read',true),true);
+ if(!mask)action('遮盖',()=>setMode('mask',true));
+ el('status').textContent=read?'拖动边框上方手柄移动，拖动右下角缩放。示例译文随选区更新。':mask?'本页用于预览遮盖效果。示例编辑仅保存在当前页面。':mode==='full'?'整个示例桌面已选中。':'在文章上拖动以重新框选，或使用边框手柄微调。';
+}
+function setMode(next,keep=false){if(next==='mask'&&!keep&&mode!=='mask')box=fit({x:0,y:0,w:paper.clientWidth,h:paper.clientHeight});mode=next;masks.forEach(m=>m.remove());masks=[];if(mode==='full')box=fit({x:0,y:0,w:paper.clientWidth,h:paper.clientHeight});else if(!keep&&mode!=='mask')resetBox();paint(frame,box);refresh();}
+function pt(e){let r=paper.getBoundingClientRect();return {x:Math.max(0,Math.min(r.width,e.clientX-r.left)),y:Math.max(0,Math.min(r.height,e.clientY-r.top))};}
+paper.onpointerdown=e=>{let kind=e.target===el('grip')?'move':e.target===el('size')?'resize':mode==='mask'?'mask':mode==='part'?'select':null;if(!kind)return;
+ drag={kind,start:pt(e),old:{...box}};paper.setPointerCapture(e.pointerId);if(kind==='mask'){draft=document.createElement('div');draft.className='shade';paper.append(draft);}e.preventDefault();};
+paper.onpointermove=e=>{if(!drag)return;let p=pt(e),s=drag.start,b=drag.old,dx=p.x-s.x,dy=p.y-s.y;
+ let rect={x:Math.min(s.x,p.x),y:Math.min(s.y,p.y),w:Math.abs(dx),h:Math.abs(dy)};
+ if(drag.kind==='mask')paint(draft,rect);else{box=fit(drag.kind==='move'?{...b,x:b.x+dx,y:b.y+dy}:drag.kind==='resize'?{...b,w:b.w+dx,h:b.h+dy}:rect);paint(frame,box);}};
+paper.onpointerup=()=>{if(!drag)return;if(draft){if(draft.offsetWidth&&draft.offsetHeight)masks.push(draft);else draft.remove();draft=null;}drag=null;refresh();};
+function cancel(){if(!drag)return;box=drag.old;paint(frame,box);draft?.remove();draft=null;drag=null;refresh();}
+paper.onpointercancel=cancel;document.onkeydown=e=>{if(e.key==='Escape')cancel();};
+for(const id of ['grip','size'])el(id).onkeydown=e=>{const d={ArrowLeft:[-4,0],ArrowRight:[4,0],ArrowUp:[0,-4],ArrowDown:[0,4]}[e.key];if(!d)return;e.preventDefault();box=fit(id==='grip'?{...box,x:box.x+d[0],y:box.y+d[1]}:{...box,w:box.w+d[0],h:box.h+d[1]});paint(frame,box);refresh();};
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+dir.onchange=()=>{textPage();resetBox();refresh();};textPage();resetBox();refresh();
+</script></html>

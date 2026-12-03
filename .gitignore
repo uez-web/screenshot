@@ -1,0 +1,28 @@
+# Local builds, installers and the bundled offline runtime
+/build/
+/dist/
+/out/
+/offline/
+
+# Downloaded dependencies and language models
+/third_party/
+/vendor/
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+*.argosmodel
+
+# Visual Studio and compiler output
+.vs/
+*.user
+*.suo
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exe
+*.dll
+
+# Machine-specific configuration
+/screen.ini
