@@ -166,23 +166,26 @@ inline std::wstring processText(HGLOBAL dib, const std::wstring &dir, bool engli
         bmp.append(reinterpret_cast<const char *>(header), file.bfSize - sizeof(file));
     }
     std::string text;
-    // The Chinese OCR recognizer also reads Latin text.
-    bool englishOnly = operation == Operation::Translate && english;
-    bool recognized = exists(dir+L"screen-ocr.exe") &&
-                      filter(dir,L"screen-ocr.exe",operation == Operation::Extract ? L"auto" :
-                             (englishOnly?L"en-US":L"zh-Hans-CN"),bmp,text,cancel);
-    if ((!recognized || text.find_first_not_of(" \t\r\n\f") == std::string::npos) &&
-        exists(dir+L"tesseract.exe")) {
-        std::string fallback;
-        if (filter(dir, L"tesseract.exe", englishOnly ? L"stdin stdout --tessdata-dir tessdata -l eng"
-                                                     : L"stdin stdout --tessdata-dir tessdata -l chi_sim+eng",
-                   bmp, fallback, cancel)) {
-            text.swap(fallback);
-            recognized = true;
+    if (operation == Operation::Extract && exists(dir + L"screen-qr.exe") &&
+        filter(dir, L"screen-qr.exe", L"", bmp, text, cancel) && !text.empty()) {
+        auto decoded = decodeUtf8(text);
+        if (!decoded.empty()) {
+            if (completed) *completed = true;
+            return decoded;
         }
     }
-    if (!recognized)
-        return L"离线文字识别失败，请检查语言包和可执行文件。";
+    if (cancel && WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return {};
+    text.clear();
+    const auto models = dir + L"pp-ocrv6\\runtime\\rapidocr\\models\\";
+    if (!exists(dir + L"python\\python.exe") || !exists(dir + L"ocr_local.py") ||
+        !exists(models + L"PP-OCRv6_det_small.onnx") || !exists(models + L"PP-OCRv6_rec_small.onnx"))
+        return L"PP-OCRv6 Small 离线识别包未安装完整。";
+    const wchar_t *arguments = operation == Operation::Extract ? L"-B ocr_local.py extract"
+                                                                : L"-B ocr_local.py article";
+    if (!filter(dir, L"python\\python.exe", arguments, bmp, text, cancel)) {
+        if (cancel && WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return {};
+        return L"离线文字识别失败，请检查 PP-OCRv6 Small 模型和本地运行库。";
+    }
     if (operation == Operation::Extract) {
         auto last = text.find_last_not_of(" \t\r\n\f");
         if (last == std::string::npos)

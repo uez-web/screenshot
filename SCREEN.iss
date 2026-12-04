@@ -1,5 +1,5 @@
 ; Compile with Inno Setup 7 after building SCREEN and preparing build\offline.
-#define BuildVersion "2026.12.3"
+#define BuildVersion "2026.12.4"
 
 [Setup]
 AppId={{752D41E9-218F-490F-BE56-D45906BC9C39}
@@ -23,7 +23,10 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "build\SCREEN.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\offline\*"; DestDir: "{app}\offline"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "build\offline\*"; DestDir: "{app}\offline"; Excludes: "screen-ocr.exe,tesseract.exe,\tessdata\*,ch_ppocr_mobile_v2.0_cls_mobile.onnx,*.pyc"; Flags: ignoreversion recursesubdirs
+
+[InstallDelete]
+Type: files; Name: "{app}\offline\screen-ocr.exe"
 
 [Icons]
 Name: "{userprograms}\SCREEN"; Filename: "{app}\SCREEN.exe"

@@ -47,7 +47,7 @@
 
 ## 5. 双向整段翻译
 
-OCR 候选为 Tesseract C++ 引擎及中英文识别数据；翻译候选为 Marian CPU 解码器配套的中译英、英译中专用编码器与解码器权重。两者均属**待验证组件**。源码可用仅能说明存在集成路径，实际发布需确定相互匹配的源码版本、编译器、运行库、分词文件和权重。逐项确认离线分发许可，包括引擎依赖和两个方向的权重。[Tesseract 项目](https://github.com/tesseract-ocr/tesseract) · [Marian 项目](https://github.com/marian-nmt/marian)
+OCR 使用 PP-OCRv6 Small，在后台子进程通过 ONNX Runtime CPU 执行文字检测和识别。OCR 模型与固定版本的 CPU 依赖随包分发。翻译使用 CTranslate2 和两套 Argos 专用模型，已有 Marian 配置可用于翻译。[PP-OCRv6 模型说明](https://rapidai.github.io/RapidOCRDocs/main/en/model_list/) · [Marian 项目](https://github.com/marian-nmt/marian)
 
 1. 用户明确选择方向，默认用相应源语言识别。OCR 输出文字、行框与块编号，保留阅读顺序；无文字时清空结果。
 2. 按文本块和行距重建段落。英文排版换行恢复词间空格，慎重处理行末连字符；中文连续汉字之间不因换行插入空格。保留段间换行、数字和标点。

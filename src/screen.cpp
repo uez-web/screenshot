@@ -1,18 +1,29 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
+#include <commctrl.h>
 #include <gdiplus.h>
+#include <dwmapi.h>
 #include <algorithm>
+#include <array>
+#include <deque>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <unordered_set>
 #include <thread>
 #include <mutex>
+#include <memory>
+#include <cmath>
+#include <unordered_map>
 #include "translation.h"
 #include "theme.h"
 #include "translation_panel.h"
+
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "comctl32.lib")
 
 namespace {
 enum Command {
@@ -29,9 +40,11 @@ enum Command {
     Freeze,
     Settings,
     Translate,
-    Extract
+    Extract,
+    ExtractRegion,
+    Workbench
 };
-enum class Stage { Idle, Selecting, Editing, Redacting, Reading };
+enum class Stage { Idle, Selecting, Recognizing, Editing, Redacting, Reading };
 constexpr UINT trayEvent = WM_APP + 1;
 HWND owner, overlay, reader;
 HWND home;
@@ -39,9 +52,9 @@ HFONT homeHeading;
 constexpr UINT showHome = WM_APP + 18;
 NOTIFYICONDATAW tray{};
 HDC snapshot;
-HDC backdrop;
-HBITMAP backdropBitmap;
-constexpr int frameThickness = 3;
+HDC frameBuffer;
+HBITMAP frameSurface;
+constexpr int frameThickness = 2;
 
 constexpr UINT translationDone = WM_APP + 2;
 unsigned revision;
@@ -51,21 +64,29 @@ std::mutex resultMutex;
 std::wstring workerText;
 unsigned workerRevision;
 bool workerReady;
+bool workerClipboard;
+bool workerCompleted;
+HGLOBAL pendingClipboardImage;
+std::wstring clipboardText;
+unsigned clipboardAttempts;
 constexpr UINT_PTR translationTimer = 73;
+constexpr UINT_PTR clipboardTimer = 74;
+constexpr UINT_PTR loadingTimer = 75;
+RECT loadingBounds{};
 
 void cancelTranslation() {
     std::lock_guard<std::mutex> lock(resultMutex);
     if (cancelEvent.h) SetEvent(cancelEvent.h);
     std::wstring().swap(workerText);
 }
-bool translationPending, fullCapture;
+bool translationPending;
 RECT selection{};
 RECT toolbar(RECT s);
 void positionPanel() {
     RECT selected=selection, tools=toolbar(selection);
     int x=GetSystemMetrics(SM_XVIRTUALSCREEN), y=GetSystemMetrics(SM_YVIRTUALSCREEN);
     OffsetRect(&selected,x,y);OffsetRect(&tools,x,y);
-    translation_panel::position(selected,tools,fullCapture);
+    translation_panel::position(selected,tools,false);
 }
 RECT initialSelection;
 int gesture; // 0 selects or draws, 1 moves, 2–9 resize using the eight handles.
@@ -80,6 +101,10 @@ Stage stage = Stage::Idle;
 POINT anchor;
 
 bool dragging;
+bool regionDrag;
+bool extractingSelection;
+bool captureForWorkbench;
+std::vector<RECT> windowTargets;
 constexpr int mosaicTile = 14;
 using MaskStroke = std::vector<RECT>;
 std::vector<MaskStroke> masks, undoneMasks;
@@ -87,6 +112,9 @@ MaskStroke stroke;
 std::unordered_set<size_t> strokeTiles;
 POINT lastBrushPoint;
 HCURSOR eraserCursor;
+HCURSOR extractCursor;
+void showWorkbench();
+void hideWorkbench();
 
 void commitMask(MaskStroke cells) {
     masks.push_back(std::move(cells));
@@ -126,7 +154,12 @@ bool stepMaskHistory(UINT action) {
 }
 
 constexpr WORD defaults[] = {MAKEWORD('A', MOD_CONTROL | MOD_ALT),
-                             MAKEWORD('F', MOD_CONTROL | MOD_ALT)};
+                             MAKEWORD('F', MOD_CONTROL | MOD_ALT),
+                             MAKEWORD('E', MOD_CONTROL | MOD_ALT)};
+constexpr int shortcutCount = ARRAYSIZE(defaults);
+constexpr Command shortcutCommands[] = {Region, Full, ExtractRegion};
+constexpr int shortcutControls[] = {110, 112, 116};
+constexpr const wchar_t *shortcutNames[] = {L"局部截图", L"全屏截图", L"提取文案"};
 constexpr BYTE modifiers[] = {MOD_CONTROL,
                               MOD_ALT,
                               MOD_SHIFT,
@@ -137,8 +170,8 @@ constexpr BYTE modifiers[] = {MOD_CONTROL,
 constexpr const wchar_t *modifierNames[] = {
     L"Ctrl", L"Alt", L"Shift", L"Ctrl+Alt", L"Ctrl+Shift", L"Alt+Shift", L"Ctrl+Alt+Shift"};
 constexpr wchar_t settingsPath[] = L"Software\\SCREEN";
-WORD shortcuts[] = {defaults[0], defaults[1]};
-int hotkeyIds[2]{};
+WORD shortcuts[] = {defaults[0], defaults[1], defaults[2]};
+int hotkeyIds[shortcutCount]{};
 bool settingsPage;
 bool hideHomeOnCapture;
 void openPage(bool settings);
@@ -161,63 +194,94 @@ std::wstring shortcutLabel(WORD shortcut) {
 int bindShortcut(WORD shortcut, int id) {
     return RegisterHotKey(owner, id, HIBYTE(shortcut) | MOD_NOREPEAT, LOBYTE(shortcut)) ? id : 0;
 }
-void loadShortcuts() {
-    DWORD packed = 0, size = sizeof(packed);
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsPath, L"Shortcuts", RRF_RT_REG_DWORD, nullptr,
-                     &packed, &size) == ERROR_SUCCESS &&
-        LOWORD(packed) != HIWORD(packed) && !shortcutLabel(LOWORD(packed)).empty() &&
-        !shortcutLabel(HIWORD(packed)).empty()) {
-        shortcuts[0] = LOWORD(packed);
-        shortcuts[1] = HIWORD(packed);
+bool uniqueShortcuts(const WORD (&values)[shortcutCount]) {
+    for (int i = 0; i < shortcutCount; ++i)
+        if (std::find(values, values + i, values[i]) != values + i) return false;
+    return true;
+}
+
+void readShortcuts(const wchar_t *path, WORD (&values)[shortcutCount]) {
+    ULONGLONG packed = 0;
+    DWORD size = sizeof(packed);
+    if (RegGetValueW(HKEY_CURRENT_USER, path, L"ShortcutsV2", RRF_RT_REG_QWORD, nullptr,
+                     &packed, &size) == ERROR_SUCCESS) {
+        WORD stored[shortcutCount]{};
+        for (int i = 0; i < shortcutCount; ++i) stored[i] = WORD(packed >> (16 * i));
+        if (uniqueShortcuts(stored) &&
+            std::all_of(std::begin(stored), std::end(stored), [](WORD k) { return !shortcutLabel(k).empty(); })) {
+            std::copy(std::begin(stored), std::end(stored), values);
+            return;
+        }
     }
-    for (int i = 0; i < 2; ++i)
+    DWORD legacy = 0;
+    size = sizeof(legacy);
+    if (RegGetValueW(HKEY_CURRENT_USER, path, L"Shortcuts", RRF_RT_REG_DWORD, nullptr,
+                     &legacy, &size) == ERROR_SUCCESS &&
+        LOWORD(legacy) != HIWORD(legacy) && !shortcutLabel(LOWORD(legacy)).empty() &&
+        !shortcutLabel(HIWORD(legacy)).empty()) {
+        values[0] = LOWORD(legacy);
+        values[1] = HIWORD(legacy);
+        for (BYTE key : {'E', 'T', 'X'}) {
+            WORD candidate = MAKEWORD(key, MOD_CONTROL | MOD_ALT);
+            if (candidate != values[0] && candidate != values[1]) {
+                values[2] = candidate;
+                break;
+            }
+        }
+    }
+}
+
+void loadShortcuts() {
+    readShortcuts(settingsPath, shortcuts);
+    for (int i = 0; i < shortcutCount; ++i)
         hotkeyIds[i] = bindShortcut(shortcuts[i], 1000 + i);
 }
-// Keep existing registrations until both new bindings and their persistent value are ready.
-const wchar_t *applyShortcuts(const WORD (&requested)[2]) {
-    if (requested[0] == requested[1])
-        return L"局部截图和全屏截图需要使用不同的快捷键。";
-    int next[2]{};
-    bool fresh[2]{};
-    const wchar_t *error = nullptr;
-    for (int i = 0; i < 2; ++i) {
-        for (int j = 0; j < 2; ++j)
+// Keep existing registrations until the new bindings and their persistent value are ready.
+std::wstring applyShortcuts(const WORD (&requested)[shortcutCount]) {
+    if (!uniqueShortcuts(requested))
+        return L"局部截图、全屏截图和提取文案需要使用不同的快捷键。";
+    int next[shortcutCount]{};
+    bool fresh[shortcutCount]{};
+    std::wstring error;
+    for (int i = 0; i < shortcutCount; ++i) {
+        for (int j = 0; j < shortcutCount; ++j)
             if (requested[i] == shortcuts[j])
                 next[i] = hotkeyIds[j];
         if (next[i])
             continue;
         int id = 1000;
-        while (id == hotkeyIds[0] || id == hotkeyIds[1] || id == next[0])
+        while (std::find(std::begin(hotkeyIds), std::end(hotkeyIds), id) != std::end(hotkeyIds) ||
+               std::find(next, next + i, id) != next + i)
             ++id;
         next[i] = bindShortcut(requested[i], id);
         if (!next[i]) {
-            error = i ? L"全屏截图快捷键不可用，请换一个组合。"
-                      : L"局部截图快捷键不可用，请换一个组合。";
+            error = std::wstring(shortcutNames[i]) + L"快捷键不可用，请换一个组合。";
             break;
         }
         fresh[i] = true;
     }
-    DWORD packed = MAKELONG(requested[0], requested[1]);
-    if (!error && RegSetKeyValueW(HKEY_CURRENT_USER, settingsPath, L"Shortcuts", REG_DWORD, &packed,
+    ULONGLONG packed = 0;
+    for (int i = 0; i < shortcutCount; ++i) packed |= ULONGLONG(requested[i]) << (16 * i);
+    if (error.empty() && RegSetKeyValueW(HKEY_CURRENT_USER, settingsPath, L"ShortcutsV2", REG_QWORD, &packed,
                                   sizeof(packed)) != ERROR_SUCCESS)
         error = L"无法保存快捷键设置，原设置仍然有效。";
-    if (error) {
-        for (int i = 0; i < 2; ++i)
+    if (!error.empty()) {
+        for (int i = 0; i < shortcutCount; ++i)
             if (fresh[i])
                 UnregisterHotKey(owner, next[i]);
         return error;
     }
     for (int old : hotkeyIds)
-        if (old && old != next[0] && old != next[1])
+        if (old && std::find(std::begin(next), std::end(next), old) == std::end(next))
             UnregisterHotKey(owner, old);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < shortcutCount; ++i) {
         hotkeyIds[i] = next[i];
         shortcuts[i] = requested[i];
     }
-    return nullptr;
+    return {};
 }
 void selectShortcut(HWND dlg, int row, WORD shortcut) {
-    int mod = 110 + row * 2;
+    int mod = shortcutControls[row];
     for (int i = 0; i < int(ARRAYSIZE(modifiers)); ++i)
         if (modifiers[i] == HIBYTE(shortcut))
             SendDlgItemMessageW(dlg, mod, CB_SETCURSEL, i, 0);
@@ -227,8 +291,8 @@ void selectShortcut(HWND dlg, int row, WORD shortcut) {
     SendMessageW(keys, CB_SETCURSEL, index, 0);
 }
 void initShortcuts(HWND dlg) {
-        for (int i = 0; i < 2; ++i) {
-            int mod = 110 + 2 * i;
+        for (int i = 0; i < shortcutCount; ++i) {
+            int mod = shortcutControls[i];
             for (auto name : modifierNames)
                 SendDlgItemMessageW(dlg, mod, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             for (int k = 0; k < 256; ++k) {
@@ -243,9 +307,9 @@ void initShortcuts(HWND dlg) {
         }
 }
 void saveShortcuts(HWND dlg) {
-        WORD requested[2]{};
-        for (int i = 0; i < 2; ++i) {
-            int mod = 110 + 2 * i;
+        WORD requested[shortcutCount]{};
+        for (int i = 0; i < shortcutCount; ++i) {
+            int mod = shortcutControls[i];
             auto m = SendDlgItemMessageW(dlg, mod, CB_GETCURSEL, 0, 0);
             auto k = SendDlgItemMessageW(dlg, mod + 1, CB_GETCURSEL, 0, 0);
             if (m < 0 || m >= int(ARRAYSIZE(modifiers)) || k < 0)
@@ -253,7 +317,7 @@ void saveShortcuts(HWND dlg) {
             requested[i] = MAKEWORD(SendDlgItemMessageW(dlg, mod + 1, CB_GETITEMDATA, k, 0), modifiers[m]);
         }
         auto error=applyShortcuts(requested);
-        SetDlgItemTextW(dlg,309,error?error:L"快捷键已保存。");
+        SetDlgItemTextW(dlg,309,error.empty() ? L"快捷键已保存。" : error.c_str());
 }
 RECT rectangle(POINT a, POINT b) {
     return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
@@ -262,12 +326,10 @@ POINT clampPoint(POINT p, RECT r) {
     return {std::clamp(p.x, r.left, r.right), std::clamp(p.y, r.top, r.bottom)};
 }
 void releaseFrame() {
-    if (backdrop)
-        DeleteDC(backdrop);
-    if (backdropBitmap)
-        DeleteObject(backdropBitmap);
-    backdrop = nullptr;
-    backdropBitmap = nullptr;
+    if (frameBuffer) DeleteDC(frameBuffer);
+    if (frameSurface) DeleteObject(frameSurface);
+    frameBuffer = nullptr;
+    frameSurface = nullptr;
     if (snapshot && oldBitmap)
         SelectObject(snapshot, oldBitmap);
     if (bitmap)
@@ -279,47 +341,24 @@ void releaseFrame() {
     bitmap = nullptr;
     pixels = nullptr;
 }
-void blurRow(const BYTE *row, const BYTE *above, const BYTE *below, BYTE *dest, int widthPixels) {
-    for (int x = 0; x < widthPixels; ++x) {
-        const size_t i = size_t(x) * 4;
-        const size_t left = x ? i - 4 : i;
-        const size_t right = x + 1 < widthPixels ? i + 4 : i;
-        for (int c = 0; c < 3; ++c) {
-            unsigned neighbors = row[left + c] + row[right + c] + above[i + c] + below[i + c];
-            unsigned sum = 48u * row[i + c] + 3u * neighbors;
-            dest[i + c] = BYTE((sum + 32) / 64);
-        }
-        dest[i + 3] = 255;
-    }
-}
-// A center-weighted one-pixel blur keeps fine strokes legible outside the selection.
-void prepareBackdrop() {
-    if (!snapshot || !pixels || !image_bounds::pixelBytes(width, height)) return;
-    backdrop = CreateCompatibleDC(snapshot);
-    BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, image_bounds::pixelBytes(width, height)};
-    void *out = nullptr;
-    backdropBitmap = CreateDIBSection(snapshot, &info, DIB_RGB_COLORS, &out, nullptr, 0);
-    if (out && backdrop && backdropBitmap && SelectObject(backdrop, backdropBitmap)) {
-        const size_t stride = size_t(width) * 4;
-        for (int y = 0; y < height; ++y) {
-            const BYTE *row = pixels + size_t(y) * stride;
-            const BYTE *above = y ? row - stride : row;
-            const BYTE *below = y + 1 < height ? row + stride : row;
-            BYTE *dest = static_cast<BYTE *>(out) + size_t(y) * stride;
-            blurRow(row, above, below, dest, width);
-        }
-        return;
-    }
-    if (backdrop)
-        DeleteDC(backdrop);
-    if (backdropBitmap)
-        DeleteObject(backdropBitmap);
-    backdrop = nullptr;
-    backdropBitmap = nullptr;
+void tintSelection(HDC dc, RECT dirty, RECT selected) {
+    RECT inside{};
+    if (!IntersectRect(&inside, &dirty, &selected)) return;
+    Gdiplus::Graphics graphics(dc);
+    Gdiplus::SolidBrush tint(Gdiplus::Color(52, 32, 32, 32));
+    graphics.FillRectangle(&tint, int(inside.left), int(inside.top),
+                          int(inside.right - inside.left), int(inside.bottom - inside.top));
 }
 void closeFrame() {
+    const bool returnToWorkbench = captureForWorkbench;
+    captureForWorkbench = false;
     cancelTranslation();
+    if (pendingClipboardImage) GlobalFree(pendingClipboardImage);
+    pendingClipboardImage = nullptr;
+    KillTimer(owner, clipboardTimer);
+    KillTimer(overlay, loadingTimer);
+    loadingBounds = {};
+    std::wstring().swap(clipboardText);
     translation_panel::clear();
     translationPending=false;
     ++revision;
@@ -332,6 +371,9 @@ void closeFrame() {
     mosaicBitmap = nullptr;
     mosaicPixels = nullptr;
     dragging = false;
+    regionDrag = false;
+    extractingSelection = false;
+    windowTargets.clear();
     if (GetCapture() == overlay)
         ReleaseCapture();
     ShowWindow(overlay, SW_HIDE);
@@ -342,6 +384,7 @@ void closeFrame() {
     undoneMasks.clear();
     stroke.clear();
     strokeTiles.clear();
+    if (returnToWorkbench) showWorkbench();
 }
 bool prepareMosaic() {
     if (!snapshot || !pixels || !image_bounds::pixelBytes(width, height)) return false;
@@ -386,19 +429,53 @@ bool prepareMosaic() {
 void fail(const wchar_t *msg) {
     MessageBoxW(stage == Stage::Idle ? owner : overlay, msg, L"SCREEN", MB_ICONWARNING);
 }
-void begin(bool full, const RECT *area = nullptr) {
+void showCaptureCard();
+
+struct WindowTargetContext {
+    LONG x, y;
+    RECT desktop;
+};
+
+BOOL CALLBACK collectWindowTarget(HWND wnd, LPARAM value) {
+    const auto &context = *reinterpret_cast<const WindowTargetContext *>(value);
+    if (!IsWindowVisible(wnd) || IsIconic(wnd) || wnd == GetShellWindow() ||
+        (GetWindowLongPtrW(wnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(wnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+        return TRUE;
+    RECT bounds{};
+    if (FAILED(DwmGetWindowAttribute(wnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
+        !GetWindowRect(wnd, &bounds)) return TRUE;
+    OffsetRect(&bounds, -context.x, -context.y);
+    RECT visible{};
+    if (IntersectRect(&visible, &bounds, &context.desktop)) windowTargets.push_back(visible);
+    return TRUE;
+}
+
+RECT windowAt(POINT point) {
+    for (const auto &target : windowTargets)
+        if (PtInRect(&target, point)) return target;
+    return {};
+}
+
+void begin(bool full, const RECT *area = nullptr, bool extract = false, bool workbench = false) {
     if (hideHomeOnCapture) ShowWindow(home, SW_HIDE);
     closeFrame();
-    fullCapture=full;
+    captureForWorkbench = workbench;
+    if (workbench) {
+        hideWorkbench();
+        DwmFlush();
+    }
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     if (!image_bounds::pixelBytes(width, height)) {
         fail(L"桌面尺寸超出支持范围。");
+        closeFrame();
         return;
     }
     HDC desktop = GetDC(nullptr);
-    if (!desktop) { fail(L"未能读取桌面。"); return; }
+    if (!desktop) { fail(L"未能读取桌面。"); closeFrame(); return; }
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, image_bounds::pixelBytes(width, height)};
     snapshot = CreateCompatibleDC(desktop);
@@ -409,14 +486,28 @@ void begin(bool full, const RECT *area = nullptr) {
         oldBitmap = SelectObject(snapshot, bitmap);
     BOOL ok = snapshot && pixels && oldBitmap &&
               BitBlt(snapshot, 0, 0, width, height, desktop, x, y, SRCCOPY | CAPTUREBLT);
+    if (ok && !full) {
+        frameBuffer = CreateCompatibleDC(desktop);
+        frameSurface = CreateCompatibleBitmap(desktop, width, height);
+        if (!frameBuffer || !frameSurface || !SelectObject(frameBuffer, frameSurface)) {
+            if (frameBuffer) DeleteDC(frameBuffer);
+            if (frameSurface) DeleteObject(frameSurface);
+            frameBuffer = nullptr;
+            frameSurface = nullptr;
+        }
+    }
     ReleaseDC(nullptr, desktop);
     if (!ok) {
-        releaseFrame();
         fail(L"未能捕获桌面。");
+        closeFrame();
         return;
     }
     GdiFlush();
     selection = full ? RECT{0, 0, width, height} : RECT{};
+    if (full) {
+        showCaptureCard();
+        return;
+    }
     if (area) {
         selection = *area;
         OffsetRect(&selection, -x, -y);
@@ -425,13 +516,18 @@ void begin(bool full, const RECT *area = nullptr) {
             closeFrame();
             return;
         }
+    } else {
+        WindowTargetContext context{x, y, {0, 0, width, height}};
+        EnumWindows(collectWindowTarget, reinterpret_cast<LPARAM>(&context));
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) selection = windowAt({cursor.x - x, cursor.y - y});
     }
-    stage = (area || full) ? Stage::Editing : Stage::Selecting;
-    if (!full)
-        prepareBackdrop();
+    stage = area ? Stage::Editing : Stage::Selecting;
+    extractingSelection = extract;
     SetWindowPos(overlay, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
     SetForegroundWindow(overlay);
     SetFocus(overlay);
+    if (extract && extractCursor) SetCursor(extractCursor);
     InvalidateRect(overlay, nullptr, FALSE);
 }
 
@@ -502,7 +598,7 @@ bool savePng(HGLOBAL dib, const wchar_t *path) {
     CLSID png = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
     bool ok;
     {
-        Gdiplus::Bitmap img(h->biWidth, h->biHeight, -stride, PixelFormat32bppRGB, top);
+        Gdiplus::Bitmap img(h->biWidth, h->biHeight, -stride, PixelFormat32bppARGB, top);
         ok = img.Save(temp, &png, nullptr) == Gdiplus::Ok;
     }
     GlobalUnlock(dib);
@@ -511,6 +607,68 @@ bool savePng(HGLOBAL dib, const wchar_t *path) {
     if (!ok)
         DeleteFileW(temp);
     return ok;
+}
+#include "capture_cards.h"
+#include "image_editor.h"
+
+std::weak_ptr<capture_cards::Card> workbenchSource;
+
+void showWorkbench() { image_editor::show(); }
+void hideWorkbench() { ShowWindow(image_editor::state.window, SW_HIDE); }
+void workbenchNewImage() { workbenchSource.reset(); }
+void workbenchScreenshot() { begin(false, nullptr, false, true); }
+
+void editCaptureCard(capture_cards::Card &card) {
+    auto &cards = capture_cards::cards;
+    auto entry = std::find_if(cards.begin(), cards.end(), [&](const auto &item) { return item.get() == &card; });
+    if (entry == cards.end()) return;
+    auto current = *entry;
+    if (image_editor::openDib(current->image)) workbenchSource = current;
+}
+
+bool finishWorkbench(HGLOBAL dib) {
+    if (auto source = workbenchSource.lock();
+        source && std::find(capture_cards::cards.begin(), capture_cards::cards.end(), source) != capture_cards::cards.end()) {
+        GlobalFree(source->image);
+        source->image = dib;
+        source->blurredSize = {};
+        source->blurredPreview.clear();
+        InvalidateRect(source->window, nullptr, FALSE);
+        return true;
+    }
+    SIZE size{image_editor::imageWidth(), image_editor::imageHeight()};
+    HMONITOR monitor = MonitorFromWindow(image_editor::state.window, MONITOR_DEFAULTTONEAREST);
+    return capture_cards::show(owner, dib, size, monitor);
+}
+
+void showCaptureCard() {
+    HGLOBAL dib = flatten();
+    if (!dib) {
+        fail(L"无法读取选区，请重新截图。");
+        closeFrame();
+        return;
+    }
+    if (captureForWorkbench) {
+        captureForWorkbench = false;
+        closeFrame();
+        if (image_editor::openDib(dib, false)) workbenchNewImage();
+        else {
+            showWorkbench();
+            MessageBoxW(image_editor::state.window, L"无法将截图载入工作台。", L"SCREEN", MB_ICONWARNING);
+        }
+        GlobalFree(dib);
+        return;
+    }
+    SIZE size{selection.right - selection.left, selection.bottom - selection.top};
+    POINT end{};
+    if (!GetCursorPos(&end)) {
+        end = {selection.left + GetSystemMetrics(SM_XVIRTUALSCREEN),
+               selection.top + GetSystemMetrics(SM_YVIRTUALSCREEN)};
+    }
+    auto monitor = MonitorFromPoint(end, MONITOR_DEFAULTTONEAREST);
+    closeFrame();
+    if (!capture_cards::show(owner, dib, size, monitor))
+        fail(L"无法打开截图预览。");
 }
 void exportFrame(bool file) {
     wchar_t path[MAX_PATH] = L"SCREEN.png";
@@ -547,11 +705,111 @@ void exportFrame(bool file) {
         fail(L"导出失败。选区仍然保留，可重试。");
 }
 Command panelAction() { return translation_panel::extracting ? Extract : Translate; }
+
+bool startTextWorker(HGLOBAL image, bool english, translation::Operation operation, bool copyResult) {
+    cancelEvent.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!cancelEvent.h || !SetTimer(owner, translationTimer, 250, nullptr)) {
+        GlobalFree(image);
+        cancelEvent.close();
+        return false;
+    }
+    try {
+        translationWorker = std::thread([image, english, operation, copyResult, version = revision, target = owner] {
+            std::wstring result;
+            bool completed = false;
+            try {
+                result = translation::processText(image, translation::directory(), english, operation,
+                                                  &completed, cancelEvent.h);
+            } catch (...) {
+                completed = false;
+            }
+            GlobalFree(image);
+            {
+                std::lock_guard<std::mutex> lock(resultMutex);
+                bool current = WaitForSingleObject(cancelEvent.h, 0) == WAIT_TIMEOUT;
+                if (current) workerText.swap(result);
+                workerCompleted = current && completed;
+                workerClipboard = copyResult;
+                workerRevision = version;
+                workerReady = true;
+            }
+            PostMessageW(target, translationDone, 0, 0);
+        });
+    } catch (...) {
+        KillTimer(owner, translationTimer);
+        cancelEvent.close();
+        GlobalFree(image);
+        return false;
+    }
+    return true;
+}
+
+void extractToClipboard() {
+    HGLOBAL image = flatten();
+    if (!image) {
+        closeFrame();
+        return;
+    }
+    stage = Stage::Recognizing;
+    RECT work{0, 0, width, height};
+    int originX = GetSystemMetrics(SM_XVIRTUALSCREEN), originY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    POINT center{(selection.left + selection.right) / 2, (selection.top + selection.bottom) / 2};
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromPoint({center.x + originX, center.y + originY}, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        work = monitor.rcWork;
+        OffsetRect(&work, -originX, -originY);
+    }
+    constexpr LONG badgeW = 124, badgeH = 38;
+    LONG x = std::clamp(center.x - badgeW / 2, work.left, std::max(work.left, work.right - badgeW));
+    LONG y = std::clamp(center.y - badgeH / 2, work.top, std::max(work.top, work.bottom - badgeH));
+    loadingBounds = {x, y, x + badgeW, y + badgeH};
+    SetTimer(overlay, loadingTimer, 33, nullptr);
+    InvalidateRect(overlay, &loadingBounds, FALSE);
+    if (translationWorker.joinable()) {
+        pendingClipboardImage = image;
+    } else if (!startTextWorker(image, false, translation::Operation::Extract, true)) {
+        closeFrame();
+    }
+}
+
+bool copyText(const std::wstring &text) {
+    // CF_UNICODETEXT uses CRLF between lines.
+    std::wstring normalized;
+    for (size_t i = 0; i < text.size(); ++i) {
+        wchar_t ch = text[i];
+        if (ch == L'\n' && (i == 0 || text[i - 1] != L'\r')) normalized += L'\r';
+        normalized += ch;
+    }
+    size_t bytes = (normalized.size() + 1) * sizeof(wchar_t);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    auto dest = data ? GlobalLock(data) : nullptr;
+    if (!dest) {
+        if (data) GlobalFree(data);
+        return false;
+    }
+    memcpy(dest, normalized.c_str(), bytes);
+    GlobalUnlock(data);
+    bool copied = false;
+    if (OpenClipboard(owner)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(data);
+    return copied;
+}
+
 void run(UINT id) {
     switch (id) {
     case Region:
     case Full:
         begin(id == Full);
+        break;
+    case ExtractRegion:
+        begin(false, nullptr, true);
+        break;
+    case Workbench:
+        showWorkbench();
         break;
     case Live: {
         RECT r = selection;
@@ -602,38 +860,9 @@ void run(UINT id) {
             translation_panel::setText(L"无法读取选区。");positionPanel();
             break;
         }
-        cancelEvent.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!cancelEvent.h || !SetTimer(owner, translationTimer, 250, nullptr)) {
-            GlobalFree(image);
-            cancelEvent.close();
+        auto operation = extract ? translation::Operation::Extract : translation::Operation::Translate;
+        if (!startTextWorker(image, english, operation, false))
             translation_panel::setText(L"无法启动文字识别任务。");
-            break;
-        }
-        try {
-            translationWorker = std::thread([image, english, extract, version = revision, target = owner] {
-                std::wstring result;
-                try {
-                    auto operation = extract ? translation::Operation::Extract : translation::Operation::Translate;
-                    result = translation::processText(image, translation::directory(), english, operation, nullptr, cancelEvent.h);
-                } catch (...) {
-                    // Empty results display a task failure on the UI thread.
-                }
-                GlobalFree(image);
-                {
-                    std::lock_guard<std::mutex> lock(resultMutex);
-                    if (WaitForSingleObject(cancelEvent.h, 0) == WAIT_TIMEOUT)
-                        workerText.swap(result);
-                    workerRevision = version;
-                    workerReady = true;
-                }
-                PostMessageW(target, translationDone, 0, 0);
-            });
-        } catch (...) {
-            KillTimer(owner, translationTimer);
-            cancelEvent.close();
-            GlobalFree(image);
-            translation_panel::setText(L"无法启动文字识别任务。");
-        }
         break;
     }
     case Undo:
@@ -677,8 +906,10 @@ INT_PTR CALLBACK homeProc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
         GetObjectW(reinterpret_cast<HFONT>(SendMessageW(wnd,WM_GETFONT,0,0)),sizeof(lf),&lf);
         lf.lfWeight=FW_BOLD;homeHeading=CreateFontIndirectW(&lf);
         initShortcuts(wnd);
-        for(int id:{110,111,112,113})
-            systemComboProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(GetDlgItem(wnd,id),GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(shortcutComboProc)));
+        for (int mod : shortcutControls)
+            for (int id : {mod, mod + 1})
+                systemComboProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+                    GetDlgItem(wnd, id), GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(shortcutComboProc)));
         for(int id:{301,303,306})SendDlgItemMessageW(wnd,id,WM_SETFONT,reinterpret_cast<WPARAM>(homeHeading),TRUE);
         switchPage(wnd,false);
         return TRUE;
@@ -720,7 +951,7 @@ INT_PTR CALLBACK homeProc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
         switch(LOWORD(wp)){
         case 212:case 213:switchPage(wnd,LOWORD(wp)==213);return TRUE;
         case 114:
-            for(int i=0;i<2;++i)selectShortcut(wnd,i,defaults[i]);
+            for(int i=0;i<shortcutCount;++i)selectShortcut(wnd,i,defaults[i]);
             SetDlgItemTextW(wnd,309,L"点击保存快捷键以应用默认组合。");return TRUE;
         case 115:saveShortcuts(wnd);return TRUE;
         case 308:toggleStartup(wnd);return TRUE;
@@ -755,10 +986,11 @@ INT_PTR CALLBACK homeProc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
 void trayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m,0,showHome,L"打开 SCREEN 首页");
-    for (int i = 0; i < 2; ++i) {
-        std::wstring label = i ? L"全屏截图" : L"局部截图";
+    AppendMenuW(m,0,Workbench,L"图片工作台");
+    for (int i = 0; i < shortcutCount; ++i) {
+        std::wstring label = shortcutNames[i];
         label += hotkeyIds[i] ? L"\t" : L"（不可用）\t";
-        AppendMenuW(m, 0, i ? Full : Region, (label + shortcutLabel(shortcuts[i])).c_str());
+        AppendMenuW(m, 0, shortcutCommands[i], (label + shortcutLabel(shortcuts[i])).c_str());
     }
     AppendMenuW(m, 0, Settings, L"设置…");
     AppendMenuW(m, 0, Quit, L"退出 SCREEN");
@@ -769,7 +1001,7 @@ void trayMenu() {
     UINT id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, target, nullptr);
     DestroyMenu(m);
     if(id==showHome)openPage(false);
-    else if (id == Region || id == Full)
+    else if (id == Region || id == Full || id == ExtractRegion)
         PostMessageW(owner, WM_COMMAND, id, 0);
     else
         run(id);
@@ -889,10 +1121,11 @@ void decoration(HDC dc, RECT r) {
 
     RECT border = r;
     for (int i = 0; i < frameThickness && !IsRectEmpty(&border); ++i) {
-        SetDCBrushColor(dc, i==0 ? theme::black : theme::white);
+        SetDCBrushColor(dc, i == 0 ? RGB(34, 34, 34) : RGB(210, 210, 210));
         FrameRect(dc, &border, brush);
         InflateRect(&border, -1, -1);
     }
+    if (stage == Stage::Selecting || stage == Stage::Recognizing) return;
     for (int i = 0; i < 9; ++i)
         if (i != 4) {
             auto h = handlePoint(r, i);
@@ -990,6 +1223,7 @@ void decoration(HDC dc, RECT r) {
     }
 }
 void invalidateDecorations(HWND wnd, RECT r) {
+    if (stage == Stage::Selecting) return;
     RECT bar = toolbar(r), label = dimensions(r);
     InvalidateRect(wnd, &bar, FALSE);
     InvalidateRect(wnd, &label, FALSE);
@@ -1019,10 +1253,85 @@ RECT adjustSelection(POINT p) {
     }
     return r;
 }
+
+void updateSelection(HWND wnd, RECT next) {
+    if (EqualRect(&selection, &next)) return;
+    RECT old = selection;
+    selection = next;
+    if (IsWindowVisible(translation_panel::window)) positionPanel();
+    invalidateDecorations(wnd, old);
+    invalidateDecorations(wnd, next);
+    RECT common{};
+    if (IntersectRect(&common, &old, &next))
+        InflateRect(&common, -frameThickness, -frameThickness);
+    auto invalidateEdges = [wnd, common](RECT r) {
+        if (IsRectEmpty(&common)) {
+            InvalidateRect(wnd, &r, FALSE);
+            return;
+        }
+        RECT strips[] = {{r.left, r.top, r.right, common.top},
+                         {r.left, common.bottom, r.right, r.bottom},
+                         {r.left, common.top, common.left, common.bottom},
+                         {common.right, common.top, r.right, common.bottom}};
+        for (auto &strip : strips) InvalidateRect(wnd, &strip, FALSE);
+    };
+    invalidateEdges(old);
+    invalidateEdges(next);
+}
+
+void drawRecognitionLoading(HDC dc, RECT r) {
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    graphics.TranslateTransform(float(r.left), float(r.top));
+    Gdiplus::GraphicsPath pill;
+    pill.AddArc(0, 0, h, h, 90, 180);
+    pill.AddArc(w - h, 0, h, h, 270, 180);
+    pill.CloseFigure();
+    Gdiplus::SolidBrush surface(Gdiplus::Color(240, 24, 24, 24));
+    Gdiplus::SolidBrush ink(Gdiplus::Color(250, 250, 250));
+    Gdiplus::Pen track(Gdiplus::Color(95, 95, 95), 2);
+    Gdiplus::Pen spinner(Gdiplus::Color(250, 250, 250), 2);
+    spinner.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+    graphics.FillPath(&surface, &pill);
+    constexpr wchar_t message[] = L"识别中…";
+    constexpr float diameter = 14, gap = 9;
+    Gdiplus::FontFamily fontFamily(L"Microsoft YaHei UI");
+    Gdiplus::GraphicsPath label;
+    Gdiplus::RectF glyphs;
+    bool haveOutline = label.AddString(message, -1, &fontFamily, Gdiplus::FontStyleRegular, 14,
+                                       Gdiplus::PointF(0, 0), Gdiplus::StringFormat::GenericTypographic()) ==
+                           Gdiplus::Ok &&
+                       label.GetBounds(&glyphs) == Gdiplus::Ok && glyphs.Width > 0;
+    float labelWidth = haveOutline ? glyphs.Width : 58;
+    float spinnerX = (w - diameter - gap - labelWidth) / 2;
+    float spinnerY = (h - diameter) / 2;
+    graphics.DrawEllipse(&track, spinnerX, spinnerY, diameter, diameter);
+    float angle = float(GetTickCount64() % 900) * 0.4f;
+    graphics.DrawArc(&spinner, spinnerX, spinnerY, diameter, diameter, angle, 116.0f);
+    float labelX = spinnerX + diameter + gap;
+    if (haveOutline) {
+        Gdiplus::Matrix offset;
+        offset.Translate(labelX - glyphs.X, (h - glyphs.Height) / 2 - glyphs.Y);
+        label.Transform(&offset);
+        graphics.FillPath(&ink, &label);
+    } else {
+        Gdiplus::Font font(L"Segoe UI", 14, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat format;
+        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        graphics.DrawString(message, -1, &font, Gdiplus::RectF(labelX, 0, labelWidth, float(h)), &format, &ink);
+    }
+}
+
 LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
     RECT desktop{0, 0, width, height};
     switch (msg) {
+    case WM_TIMER:
+        if (key == loadingTimer && stage == Stage::Recognizing)
+            InvalidateRect(wnd, &loadingBounds, FALSE);
+        return 0;
     case translation_panel::dismiss:
         cancelTranslation();
         translationPending = false;
@@ -1032,6 +1341,14 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case translation_panel::changeDirection:
         ++revision;run(panelAction());return 0;
     case WM_SETCURSOR: {
+        if (stage == Stage::Recognizing) {
+            SetCursor(LoadCursorW(nullptr, IDC_APPSTARTING));
+            return TRUE;
+        }
+        if (stage == Stage::Selecting && extractingSelection && extractCursor) {
+            SetCursor(extractCursor);
+            return TRUE;
+        }
         POINT mouse;
         GetCursorPos(&mouse);
         ScreenToClient(wnd, &mouse);
@@ -1054,21 +1371,14 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     }
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC dc = BeginPaint(wnd, &ps);
+        HDC display = BeginPaint(wnd, &ps);
+        HDC dc = frameBuffer ? frameBuffer : display;
         auto r = ps.rcPaint;
         if (snapshot) {
-            int saved = SaveDC(dc);
-            if (backdrop && saved)
-                ExcludeClipRect(dc, selection.left, selection.top, selection.right,
-                                selection.bottom);
             BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                   backdrop ? backdrop : snapshot, r.left, r.top, SRCCOPY);
-            if (saved)
-                RestoreDC(dc, saved);
-            RECT inside{};
-            if (backdrop && IntersectRect(&inside, &r, &selection))
-                BitBlt(dc, inside.left, inside.top, inside.right - inside.left,
-                       inside.bottom - inside.top, snapshot, inside.left, inside.top, SRCCOPY);
+                   snapshot, r.left, r.top, SRCCOPY);
+            if (stage == Stage::Selecting || stage == Stage::Recognizing)
+                tintSelection(dc, r, selection);
         }
         auto paintMask = [&](RECT mask) {
             RECT clip{}, dirty{};
@@ -1083,10 +1393,23 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
             for (const RECT &cell : stroke) paintMask(cell);
         if (!IsRectEmpty(&selection))
             decoration(dc, selection);
+        RECT dirtyLoading{};
+        if (stage == Stage::Recognizing && IntersectRect(&dirtyLoading, &r, &loadingBounds))
+            drawRecognitionLoading(dc, loadingBounds);
+        if (frameBuffer)
+            BitBlt(display, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                   frameBuffer, r.left, r.top, SRCCOPY);
         EndPaint(wnd, &ps);
         return 0;
     }
+    case WM_ERASEBKGND:
+        return 1;
     case WM_LBUTTONDOWN: {
+        if (stage == Stage::Recognizing) return 0;
+        if (stage == Stage::Selecting) {
+            updateSelection(wnd, windowAt(p));
+            regionDrag = false;
+        }
         if (stage != Stage::Selecting) {
             RECT bar = toolbar(selection);
             if (PtInRect(&bar, p)) {
@@ -1123,32 +1446,19 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     }
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
+        if (stage == Stage::Selecting && !dragging && msg == WM_MOUSEMOVE) {
+            updateSelection(wnd, windowAt(p));
+            return 0;
+        }
         if (dragging) {
-            bool selecting = gesture || stage == Stage::Selecting;
-            if (selecting) {
-                RECT old = selection;
-                selection = gesture ? adjustSelection(p) : rectangle(anchor, clampPoint(p, desktop));
-                const RECT &active = selection;
-                if(IsWindowVisible(translation_panel::window))positionPanel();
-                invalidateDecorations(wnd, old);
-                invalidateDecorations(wnd, active);
-                RECT common{};
-                IntersectRect(&common, &old, &active);
-                InflateRect(&common, -frameThickness, -frameThickness);
-                auto edges = [wnd, common](RECT r) {
-                    if (IsRectEmpty(&common)) {
-                        InvalidateRect(wnd, &r, FALSE);
-                        return;
-                    }
-                    RECT strips[] = {{r.left, r.top, r.right, common.top},
-                                     {r.left, common.bottom, r.right, r.bottom},
-                                     {r.left, common.top, common.left, common.bottom},
-                                     {common.right, common.top, r.right, common.bottom}};
-                    for (auto &strip : strips)
-                        InvalidateRect(wnd, &strip, FALSE);
-                };
-                edges(old);
-                edges(active);
+            if (stage == Stage::Selecting) {
+                int thresholdX = IsRectEmpty(&initialSelection) ? 1 : GetSystemMetrics(SM_CXDRAG);
+                int thresholdY = IsRectEmpty(&initialSelection) ? 1 : GetSystemMetrics(SM_CYDRAG);
+                regionDrag = regionDrag || std::abs(p.x - anchor.x) >= thresholdX ||
+                             std::abs(p.y - anchor.y) >= thresholdY;
+                if (regionDrag) updateSelection(wnd, rectangle(anchor, clampPoint(p, desktop)));
+            } else if (gesture) {
+                updateSelection(wnd, adjustSelection(p));
             } else {
                 RECT dirty = brushSegment(lastBrushPoint,p);
                 lastBrushPoint = p;
@@ -1160,10 +1470,16 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
                 if (stage == Stage::Selecting) {
                     if (IsRectEmpty(&selection))
                         closeFrame();
+                    else if (extractingSelection)
+                        extractToClipboard();
+                    else if (captureForWorkbench || GetKeyState(VK_SHIFT) >= 0)
+                        showCaptureCard();
                     else {
                         stage = Stage::Editing;
+                        InvalidateRect(wnd, &selection, FALSE);
                         invalidateDecorations(wnd, selection);
                     }
+                    return 0;
                 } else if (!gesture && !stroke.empty())
                     commitMask(std::move(stroke));
                 gesture = 0;
@@ -1175,6 +1491,11 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case WM_CAPTURECHANGED:
         if (dragging) {
             dragging = false;
+            if (stage == Stage::Selecting) {
+                POINT cursor{};
+                if (GetCursorPos(&cursor) && ScreenToClient(wnd, &cursor))
+                    updateSelection(wnd, windowAt(cursor));
+            }
             stroke.clear();
             strokeTiles.clear();
             InvalidateRect(wnd, nullptr, FALSE);
@@ -1186,7 +1507,7 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case WM_KEYDOWN:
         if (key == VK_ESCAPE)
             closeFrame();
-        else if (!dragging) {
+        else if (!dragging && stage != Stage::Recognizing) {
             if (key == VK_RETURN)
                 run(Copy);
             if (key == 'S')
@@ -1209,22 +1530,49 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     return DefWindowProcW(wnd, msg, key, value);
 }
 LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
+    if (msg == WM_TIMER && key == clipboardTimer) {
+        if (stage == Stage::Recognizing && !clipboardText.empty() &&
+            (copyText(clipboardText) || --clipboardAttempts == 0)) {
+            closeFrame();
+        }
+        return 0;
+    }
     if (msg == translationDone || (msg == WM_TIMER && key == translationTimer)) {
         std::wstring result;
         unsigned version;
+        bool copyResult, completed;
         {
             std::lock_guard<std::mutex> lock(resultMutex);
             if (!workerReady) return 0;
             result.swap(workerText);
             version = workerRevision;
+            copyResult = workerClipboard;
+            completed = workerCompleted;
             workerReady = false;
         }
         translationWorker.join();
         cancelEvent.close();
         KillTimer(wnd, translationTimer);
+        if (pendingClipboardImage) {
+            auto image = pendingClipboardImage;
+            pendingClipboardImage = nullptr;
+            if (!startTextWorker(image, false, translation::Operation::Extract, true))
+                closeFrame();
+            return 0;
+        }
+        if (copyResult && version == revision && stage == Stage::Recognizing) {
+            if (completed && !result.empty() && !copyText(result) &&
+                SetTimer(wnd, clipboardTimer, 35, nullptr)) {
+                clipboardAttempts = 8;
+                clipboardText = std::move(result);
+            } else {
+                closeFrame();
+            }
+            return 0;
+        }
         if(IsWindowVisible(translation_panel::window) && !dragging){
             if(translationPending)run(panelAction());
-            else if(version==revision){
+            else if(!copyResult && version==revision){
                 translation_panel::setText(result.empty() ? L"文字处理失败。" : result);positionPanel();
             }
         }
@@ -1236,9 +1584,11 @@ LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
         return 0;
     }
     if (msg == WM_HOTKEY) {
-            for (int i = 0; i < 2; ++i)
-                if (int(key) == hotkeyIds[i])
-                    run(i ? Full : Region);
+        for (int i = 0; i < shortcutCount; ++i)
+            if (hotkeyIds[i] && int(key) == hotkeyIds[i]) {
+                run(shortcutCommands[i]);
+                break;
+            }
         return 0;
     }
     if (msg == WM_COMMAND) {
@@ -1250,7 +1600,23 @@ LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
 } // namespace
 int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In_ int) {
     eraserCursor = LoadCursorW(app, MAKEINTRESOURCEW(102));
+    extractCursor = LoadCursorW(app, MAKEINTRESOURCEW(103));
     if (!wcscmp(args, L"--self-test")) {
+        windowTargets = {{20, 20, 80, 80}, {0, 0, 100, 100}};
+        RECT front = windowAt({30, 30}), back = windowAt({10, 10}), outside = windowAt({100, 100});
+        if (!EqualRect(&front, &windowTargets[0]) || !EqualRect(&back, &windowTargets[1]) ||
+            !IsRectEmpty(&outside)) return 15;
+        windowTargets.clear();
+        const DWORD edge[]{0, 0, 0, 0xffffff, 0xffffff, 0xffffff};
+        DWORD softened[ARRAYSIZE(edge)]{};
+        capture_cards::gaussianPass(edge, softened, ARRAYSIZE(edge), 1, true);
+        if (softened[2] == 0 || softened[3] == 0xffffff || softened[2] >= softened[3]) return 13;
+        DWORD rounded[20 * 20];
+        std::fill_n(rounded, ARRAYSIZE(rounded), DWORD(0xffffff));
+        capture_cards::roundPreview(rounded, 20, 20);
+        auto partialAlpha = [](DWORD pixel) { return pixel > 0 && pixel < 0xffffffff; };
+        if (rounded[0] || rounded[210] != 0xffffffff ||
+            std::none_of(rounded, rounded + ARRAYSIZE(rounded), partialAlpha)) return 14;
         width = 4;
         height = 3;
         BYTE sample[48];
@@ -1270,7 +1636,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                      bytes[8] == 0 && bytes[11] == 255 && bytes[16] == 127;
         GlobalUnlock(output);
         GlobalFree(output);
-        valid = valid && eraserCursor && stepMaskHistory(Undo) && masks.empty() &&
+        valid = valid && extractCursor && eraserCursor && stepMaskHistory(Undo) && masks.empty() &&
                 stepMaskHistory(Redo) && masks.size() == 1 && !stepMaskHistory(Redo);
         stepMaskHistory(Undo);
         commitMask({{1, 1, 2, 2}});
@@ -1304,6 +1670,30 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         ULONG_PTR graphicsToken;
         if (Gdiplus::GdiplusStartup(&graphicsToken, &init, nullptr) != Gdiplus::Ok)
             return 6;
+        {
+            constexpr int previewWidth = 270, previewHeight = 88;
+            const RECT layout{0, 0, previewWidth, previewHeight};
+            capture_cards::Card sampleCard;
+            std::vector<DWORD> overlayPixels(previewWidth * previewHeight, 0x202020);
+            capture_cards::paintSmoothOverlay(sampleCard, overlayPixels.data(), layout);
+            RECT copyBounds = capture_cards::button(capture_cards::Copy, layout);
+            auto shade = [&](int x, int y) { return overlayPixels[size_t(y) * previewWidth + x] & 255; };
+            valid = valid && shade((copyBounds.left + copyBounds.right) / 2, copyBounds.top + 3) > 220 &&
+                    shade(copyBounds.left, copyBounds.top) < 40;
+            bool smoothEdge = false;
+            for (int y = copyBounds.top; y < copyBounds.top + 10; ++y)
+                for (int x = copyBounds.left; x < copyBounds.left + 12; ++x)
+                    smoothEdge |= shade(x, y) > 40 && shade(x, y) < 220;
+            valid = valid && smoothEdge;
+            sampleCard.pinned = true;
+            sampleCard.source = {540, 176};
+            std::fill(overlayPixels.begin(), overlayPixels.end(), 0x606060);
+            capture_cards::paintSmoothOverlay(sampleCard, overlayPixels.data(), layout);
+            RECT badge = capture_cards::zoomBadge(layout);
+            valid = valid && capture_cards::zoomLabel(sampleCard.source, layout) == L"50%" &&
+                    shade(badge.left + 10, badge.top + 5) < 96 &&
+                    shade(previewWidth / 2, previewHeight - 5) == 96;
+        }
         width = 48;
         height = 48;
         snapshot = CreateCompatibleDC(nullptr);
@@ -1319,12 +1709,18 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             !PatBlt(snapshot, 0, 0, 24, 48, BLACKNESS) ||
             !PatBlt(snapshot, 36, 0, 1, 48, BLACKNESS) || !GdiFlush())
             return 7;
-        prepareBackdrop();
-        // A thin dark stroke on white must retain strong local contrast.
-        valid = valid && backdrop && GetPixel(backdrop, 30, 24) == RGB(239, 239, 239) &&
-                GetPixel(backdrop, 36, 24) == RGB(24, 24, 24) &&
-                GetPixel(backdrop, 24, 24) == RGB(227, 227, 227) &&
-                GetPixel(snapshot, 24, 24) == RGB(255, 255, 255);
+        HDC preview = CreateCompatibleDC(snapshot);
+        HBITMAP previewBitmap = CreateDIBSection(snapshot, &info, DIB_RGB_COLORS, &buffer, nullptr, 0);
+        if (!preview || !previewBitmap) return 7;
+        auto previous = SelectObject(preview, previewBitmap);
+        BitBlt(preview, 0, 0, 48, 48, snapshot, 0, 0, SRCCOPY);
+        tintSelection(preview, {0, 0, 48, 48}, {26, 0, 34, 48});
+        valid = valid && GetPixel(preview, 30, 24) != RGB(255, 255, 255) &&
+                GetPixel(preview, 24, 24) == RGB(255, 255, 255) &&
+                GetPixel(snapshot, 30, 24) == RGB(255, 255, 255);
+        SelectObject(preview, previous);
+        DeleteObject(previewBitmap);
+        DeleteDC(preview);
         valid = valid && prepareMosaic();
         if (mosaicPixels)
             valid = valid && GetPixel(mosaicDC, 23, 10) == GetPixel(mosaicDC, 24, 10) &&
@@ -1342,7 +1738,390 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             DeleteDC(mosaicDC);
         if (mosaicBitmap)
             DeleteObject(mosaicBitmap);
-        releaseFrame();
+        valid = valid && capture_cards::registerWindow(app);
+        selection = {24, 0, 32, 8};
+        HGLOBAL duplicate = flatten();
+        if (!duplicate) return 11;
+        showCaptureCard();
+        auto &cards = capture_cards::cards;
+        if (cards.size() != 1) return 11;
+        auto &first = *cards.front();
+        RECT left{}, right{}, second{};
+        GetWindowRect(first.window, &left);
+        RECT cardArea = capture_cards::workArea(first.monitor);
+        // The capture overlay has released its snapshot, while the card retains the original.
+        valid = valid && !pixels && left.left == cardArea.left + capture_cards::margin;
+        auto cardPixels = static_cast<const BITMAPINFOHEADER *>(GlobalLock(first.image));
+        if (!cardPixels) return 11;
+        valid = valid && cardPixels->biWidth == 8 && cardPixels->biHeight == 8 &&
+                reinterpret_cast<const BYTE *>(cardPixels + 1)[0] == 255;
+        GlobalUnlock(first.image);
+        if (FAILED(OleInitialize(nullptr)) || !capture_cards::prepareDragDirectory()) return 12;
+        auto dropPath = capture_cards::dragDirectory + L"\\test.png";
+        capture_cards::droppedFiles.push_back(dropPath);
+        IDataObject *dropData = nullptr;
+        valid = valid && savePng(first.image, dropPath.c_str()) &&
+                SUCCEEDED(capture_cards::fileDropData(dropPath.c_str(), &dropData));
+        if (dropData) {
+            FORMATETC files{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM medium{};
+            if (SUCCEEDED(dropData->GetData(&files, &medium))) {
+                wchar_t result[MAX_PATH]{};
+                valid = valid && DragQueryFileW(static_cast<HDROP>(medium.hGlobal), 0,
+                                                result, ARRAYSIZE(result)) && dropPath == result;
+                ReleaseStgMedium(&medium);
+            } else valid = false;
+            dropData->Release();
+        }
+        OleUninitialize();
+        if (!capture_cards::show(owner, duplicate, first.source, first.monitor)) return 11;
+        auto &nextCard = *cards.back();
+        capture_cards::showFeedback(nextCard, capture_cards::Copy);
+        nextCard.feedbackStart -= capture_cards::feedbackPulseMs / 2;
+        valid = valid && capture_cards::buttonScale(nextCard, capture_cards::Copy) > 1.0f &&
+                capture_cards::buttonScale(nextCard, capture_cards::Save) == 1.0f;
+        nextCard.feedbackStart -= capture_cards::feedbackHoldMs;
+        SendMessageW(nextCard.window, WM_TIMER, capture_cards::feedbackTimer, 0);
+        valid = valid && nextCard.feedbackButton == -1;
+        GetWindowRect(first.window, &left);
+        GetWindowRect(nextCard.window, &second);
+        valid = valid && cards.size() == 2 && left.bottom == cardArea.bottom - capture_cards::margin &&
+                second.left == left.left && second.bottom + capture_cards::gap == left.top &&
+                (GetWindowLongPtrW(nextCard.window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+                IsWindowVisible(nextCard.shadow) && nextCard.shadowSize.cx > 0 &&
+                nextCard.renderedSize.cx == second.right - second.left;
+        capture_cards::pin(first);
+        capture_cards::pin(nextCard);
+        GetWindowRect(first.window, &right);
+        valid = valid && first.motion == capture_cards::Motion::Entering && right.left > first.layout.left;
+        for (auto &card : cards) {
+            card->motionStart -= capture_cards::enterMs;
+            SendMessageW(card->window, WM_TIMER, capture_cards::motionTimer, 0);
+        }
+        GetWindowRect(first.window, &right);
+        GetWindowRect(cards.back()->window, &second);
+        valid = valid && cards.size() == 2 && right.right == cardArea.right - capture_cards::margin &&
+                right.right - right.left == capture_cards::pinnedWidth &&
+                right.bottom - right.top <= capture_cards::pinnedMaxHeight &&
+                second.right == right.right && second.top == right.bottom + capture_cards::gap;
+        capture_cards::requestClose(first);
+        valid = valid && first.motion == capture_cards::Motion::Leaving;
+        first.motionStart -= capture_cards::leaveMs - 30;
+        SendMessageW(first.window, WM_TIMER, capture_cards::motionTimer, 0);
+        GetWindowRect(first.window, &right);
+        valid = valid && right.left > first.layout.left;
+        first.motionStart -= capture_cards::leaveMs;
+        SendMessageW(first.window, WM_TIMER, capture_cards::motionTimer, 0);
+        GetWindowRect(cards.front()->window, &second);
+        valid = valid && cards.size() == 1 && second.top == cardArea.top + capture_cards::margin;
+        begin(true);
+        if (cards.size() != 2) return 16;
+        auto &floating = *cards.front();
+        auto &leftCard = *cards.back();
+        RECT pinnedClient{};
+        GetClientRect(floating.window, &pinnedClient);
+        valid = valid && capture_cards::hitButton(floating, pinnedClient, {12, 12}) == capture_cards::Close &&
+                capture_cards::hitButton(floating, pinnedClient, {pinnedClient.right - 12, 12}) == capture_cards::Pin &&
+                capture_cards::hitButton(floating, pinnedClient, {pinnedClient.right / 2, pinnedClient.bottom / 2}) < 0;
+        floating.dragOrigin = {10, 10};
+        floating.screenDragOrigin = {second.left + 10, second.top + 10};
+        capture_cards::movePin(floating, {leftCard.layout.left + 10, leftCard.layout.top + 10});
+        capture_cards::finishPinDrag(floating);
+        RECT movedPin = floating.layout;
+        capture_cards::arrange(floating.monitor);
+        bool abovePreview = false;
+        for (HWND above = GetWindow(leftCard.window, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV))
+            if (above == floating.window) { abovePreview = true; break; }
+        valid = valid && floating.manuallyPositioned && EqualRect(&movedPin, &floating.layout) &&
+                floating.layout.left == leftCard.layout.left && abovePreview;
+        POINT zoomAt{(movedPin.left + movedPin.right) / 2, (movedPin.top + movedPin.bottom) / 2};
+        capture_cards::zoomPin(floating, zoomAt, WHEEL_DELTA);
+        LONG enlarged = floating.layout.right - floating.layout.left;
+        valid = valid && enlarged > movedPin.right - movedPin.left;
+        capture_cards::zoomPin(floating, zoomAt, -WHEEL_DELTA);
+        valid = valid && floating.layout.right - floating.layout.left < enlarged;
+        GetClientRect(floating.window, &pinnedClient);
+        RECT zoomControl = capture_cards::zoomBadge(pinnedClient);
+        POINT onZoom{(zoomControl.left + zoomControl.right) / 2, (zoomControl.top + zoomControl.bottom) / 2};
+        valid = valid && capture_cards::hitButton(floating, pinnedClient, onZoom) == capture_cards::Zoom;
+        floating.hovered = true;
+        SendMessageW(floating.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(onZoom.x, onZoom.y));
+        SendMessageW(floating.window, WM_LBUTTONUP, 0, MAKELPARAM(onZoom.x, onZoom.y));
+        GetClientRect(floating.window, &pinnedClient);
+        valid = valid && capture_cards::zoomLabel(floating.source, pinnedClient, floating.pinScale) == L"100%" &&
+                floating.renderedSize.cx == pinnedClient.right && floating.renderedSize.cy == pinnedClient.bottom;
+        capture_cards::close(floating);
+        valid = valid && cards.size() == 1 && !cards.front()->pinned && stage == Stage::Idle &&
+                cards.front()->source.cx == GetSystemMetrics(SM_CXVIRTUALSCREEN) &&
+                cards.front()->source.cy == GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (cards.size() == 1) {
+            auto &animated = *cards.front();
+            RECT entering{};
+            valid = valid && capture_cards::startMotion(animated, capture_cards::Motion::Entering);
+            capture_cards::place(animated);
+            GetWindowRect(animated.window, &entering);
+            valid = valid && entering.left < animated.layout.left &&
+                    capture_cards::motionProgress(capture_cards::Motion::Entering, 0.8) > 1.0 &&
+                    capture_cards::motionProgress(capture_cards::Motion::Leaving, 0.3) < 0.0;
+            animated.motionStart -= capture_cards::enterMs;
+            SendMessageW(animated.window, WM_TIMER, capture_cards::motionTimer, 0);
+            valid = valid && animated.motion == capture_cards::Motion::None;
+            capture_cards::requestClose(animated);
+            if (cards.size() == 1) {
+                valid = valid && animated.motion == capture_cards::Motion::Leaving;
+                animated.motionStart -= capture_cards::leaveMs;
+                SendMessageW(animated.window, WM_TIMER, capture_cards::motionTimer, 0);
+            }
+            valid = valid && cards.empty();
+        }
+        capture_cards::shutdown();
+        if (!image_editor::create(app, {workbenchScreenshot, workbenchNewImage, finishWorkbench})) return 18;
+        {
+            using namespace Gdiplus;
+            auto editorFixture = std::make_unique<Bitmap>(80, 60, PixelFormat32bppARGB);
+            {
+                Graphics canvas(editorFixture.get());
+                canvas.Clear(Color(255, 255, 255));
+                SolidBrush black(Color(0, 0, 0));
+                canvas.FillRectangle(&black, 0, 0, 7, 14);
+            }
+            image_editor::replace(std::move(editorFixture));
+            auto &editor = image_editor::state;
+            const RECT &circleButton = editor.buttons[image_editor::Circle];
+            valid = valid && image_editor::enabled(image_editor::Save) && !IsRectEmpty(&editor.view) &&
+                    image_editor::hitTool({circleButton.left + 1, circleButton.top + 1}) == image_editor::Circle;
+            RECT client{};
+            GetClientRect(editor.window, &client);
+            MINMAXINFO limits{};
+            SendMessageW(editor.window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
+            valid = valid && client.right == 1200 && limits.ptMinTrackSize.x == 1200;
+            const RECT &saveButton = editor.buttons[image_editor::Save], &doneButton = editor.buttons[image_editor::Done],
+                       &minButton = editor.buttons[image_editor::MinimizeWindow], &closeButton = editor.buttons[image_editor::CloseWindow];
+            const RECT &colorButton = editor.buttons[image_editor::ColorPicker], &undoButton = editor.buttons[image_editor::Undo];
+            valid = valid && editor.logo && !(GetWindowLongPtrW(editor.window, GWL_STYLE) & WS_CAPTION) &&
+                    !(GetWindowLongPtrW(editor.window, GWL_STYLE) & WS_THICKFRAME) &&
+                    (colorButton.top < undoButton.top || colorButton.right < undoButton.left) &&
+                    (saveButton.top > editor.buttons[image_editor::Redo].top ||
+                     saveButton.left > editor.buttons[image_editor::Redo].right) &&
+                    (doneButton.top > minButton.top || doneButton.right < minButton.left) &&
+                    closeButton.right == client.right - 10;
+            for (const RECT &button : editor.buttons)
+                valid = valid && button.right - button.left == image_editor::preferredButtonWidth;
+            Bitmap labelFixture(50, 30, PixelFormat32bppARGB);
+            {
+                Graphics graphics(&labelFixture);
+                graphics.Clear(Color(0, 0, 0));
+                graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+                image_editor::buttonLabel(graphics, L"保存", {0, 0, 50, 30}, Color(255, 255, 255));
+            }
+            int topInk = 30, bottomInk = -1;
+            for (int y = 0; y < 30; ++y)
+                for (int x = 0; x < 50; ++x) {
+                    Color pixel;
+                    if (labelFixture.GetPixel(x, y, &pixel) == Ok && pixel.GetR() > 64) {
+                        topInk = std::min(topInk, y);
+                        bottomInk = std::max(bottomInk, y);
+                    }
+                }
+            valid = valid && bottomInk >= topInk && std::abs(topInk + bottomInk - 29) <= 2;
+            POINT title{20, 22}, minimize{minButton.left + 4, 22}, corner{0, 0};
+            ClientToScreen(editor.window, &title);
+            ClientToScreen(editor.window, &minimize);
+            ClientToScreen(editor.window, &corner);
+            valid = valid && image_editor::windowHitTest(editor.window, title) == HTCAPTION &&
+                    image_editor::windowHitTest(editor.window, minimize) == HTCLIENT &&
+                    image_editor::windowHitTest(editor.window, corner) == HTTOPLEFT;
+            image_editor::activate(image_editor::MaximizeWindow);
+            MONITORINFO editorMonitor{sizeof(editorMonitor)};
+            RECT maximized{};
+            GetClientRect(editor.window, &maximized);
+            valid = valid && IsZoomed(editor.window) && GetMonitorInfoW(
+                MonitorFromWindow(editor.window, MONITOR_DEFAULTTONEAREST), &editorMonitor) &&
+                maximized.right == editorMonitor.rcWork.right - editorMonitor.rcWork.left &&
+                maximized.bottom == editorMonitor.rcWork.bottom - editorMonitor.rcWork.top;
+            image_editor::activate(image_editor::MaximizeWindow);
+            image_editor::activate(image_editor::MinimizeWindow);
+            valid = valid && IsIconic(editor.window) && !IsWindowVisible(editor.shadow);
+            image_editor::show();
+            valid = valid && !IsZoomed(editor.window) && !IsIconic(editor.window);
+            HRGN roundedRegion = CreateRectRgn(0, 0, 0, 0);
+            if (!roundedRegion) return 18;
+            valid = valid && GetWindowRgn(editor.window, roundedRegion) == COMPLEXREGION &&
+                    !PtInRegion(roundedRegion, 0, 0) && PtInRegion(roundedRegion, 20, 0) &&
+                    IsWindowVisible(editor.shadow) && GetWindow(editor.window, GW_HWNDNEXT) == editor.shadow;
+            SendMessageW(editor.window, WM_NCACTIVATE, FALSE, 0);
+            valid = valid && !(GetWindowLongPtrW(editor.window, GWL_STYLE) & WS_THICKFRAME) &&
+                    GetWindowRgn(editor.window, roundedRegion) == COMPLEXREGION;
+            DeleteObject(roundedRegion);
+            RECT originalBounds{}, resizedBounds{};
+            GetWindowRect(editor.window, &originalBounds);
+            POINT grip{originalBounds.right - 2, originalBounds.bottom - 2};
+            SendMessageW(editor.window, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT, MAKELPARAM(grip.x, grip.y));
+            image_editor::resizeWindow(editor.window, {grip.x + 12, grip.y + 14});
+            GetWindowRect(editor.window, &resizedBounds);
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, 0);
+            valid = valid && resizedBounds.right == originalBounds.right + 12 &&
+                    resizedBounds.bottom == originalBounds.bottom + 14 && editor.resizeEdge == 0;
+            SetWindowPos(editor.window, nullptr, originalBounds.left, originalBounds.top,
+                         originalBounds.right - originalBounds.left, originalBounds.bottom - originalBounds.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            constexpr int compactLayoutWidth = 740;
+            SetWindowPos(editor.window, nullptr, 0, 0, compactLayoutWidth, 480,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            valid = valid && editor.toolbarBottom > image_editor::toolbarHeight;
+            for (int i = 0; i < image_editor::ToolCount; ++i) {
+                const auto &button = editor.buttons[i];
+                valid = valid && button.right - button.left == image_editor::preferredButtonWidth &&
+                        button.left >= 0 && button.right <= compactLayoutWidth;
+                for (int j = 0; j < i; ++j) {
+                    RECT overlap{};
+                    valid = valid && !IntersectRect(&overlap, &button, &editor.buttons[j]);
+                }
+            }
+            SetWindowPos(editor.window, nullptr, 0, 0, originalBounds.right - originalBounds.left,
+                         originalBounds.bottom - originalBounds.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            image_editor::activate(image_editor::Solid);
+            auto canvasPoint = [&](int x, int y) { return MAKELPARAM(editor.view.left + x, editor.view.top + y); };
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(22, 17));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(54, 43));
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, canvasPoint(54, 43));
+            Color center;
+            editor.image->GetPixel(36, 30, &center);
+            const auto originalInk = image_editor::swatchColor(0);
+            valid = valid && editor.dirty && center.GetValue() == originalInk.GetValue() &&
+                    image_editor::annotationColor().GetValue() == originalInk.GetValue() &&
+                    ARRAYSIZE(image_editor::palette) == 20;
+            image_editor::activate(image_editor::Mosaic);
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(6, 6));
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, canvasPoint(6, 6));
+            Color coveredPixel, otherPixel;
+            editor.image->GetPixel(3, 3, &coveredPixel);
+            editor.image->GetPixel(10, 10, &otherPixel);
+            valid = valid && coveredPixel.GetR() > 115 && coveredPixel.GetR() < 145 &&
+                    coveredPixel.GetValue() == otherPixel.GetValue();
+            const auto mosaicRevision = editor.revision;
+            image_editor::showPicker(image_editor::Picker::Palette);
+            valid = valid && editor.picker == image_editor::Picker::Palette && IsWindowVisible(editor.pickerWindow) &&
+                    GetWindowLongPtrW(editor.pickerWindow, GWL_EXSTYLE) & WS_EX_LAYERED;
+            constexpr int paletteEdge = floating_card::shadowInset + image_editor::palettePadding;
+            constexpr int swatchPitch = image_editor::swatchSize;
+            for (int i = 0; i < int(ARRAYSIZE(image_editor::palette)); ++i) {
+                POINT p{paletteEdge + (i % image_editor::paletteColumns) * swatchPitch + swatchPitch / 2,
+                        paletteEdge + (i / image_editor::paletteColumns) * swatchPitch + swatchPitch / 2};
+                valid = valid && image_editor::swatchAt(p) == i;
+            }
+            valid = valid && image_editor::swatchAt({0, 0}) == -1 &&
+                    floating_card::shadowAlpha(100, 156, image_editor::paletteSize) >
+                    floating_card::shadowAlpha(100, 171, image_editor::paletteSize);
+            SendMessageW(editor.pickerWindow, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(paletteEdge + 4 * swatchPitch + swatchPitch / 2,
+                                    paletteEdge + swatchPitch + swatchPitch / 2));
+            valid = valid && editor.picker == image_editor::Picker::None && !IsWindowVisible(editor.pickerWindow);
+            valid = valid && editor.revision == mosaicRevision &&
+                    image_editor::annotationColor().GetValue() == image_editor::swatchColor(9).GetValue();
+            image_editor::applyText({3, 38}, L"Text");
+            bool chosenInkVisible = false;
+            for (int y = 38; y < 60; ++y)
+                for (int x = 3; x < 47; ++x) {
+                    Color pixel;
+                    if (editor.image->GetPixel(x, y, &pixel) == Ok)
+                        chosenInkVisible |= pixel.GetValue() == image_editor::swatchColor(9).GetValue();
+                }
+            valid = valid && chosenInkVisible;
+            valid = valid && editor.revision > mosaicRevision && image_editor::enabled(image_editor::Undo);
+            image_editor::activate(image_editor::Undo);
+            valid = valid && editor.revision == mosaicRevision && image_editor::enabled(image_editor::Redo);
+            image_editor::activate(image_editor::Undo);
+            editor.image->GetPixel(3, 3, &coveredPixel);
+            editor.image->GetPixel(10, 10, &otherPixel);
+            valid = valid && coveredPixel.GetR() == 0 && otherPixel.GetR() == 255;
+            image_editor::activate(image_editor::Undo);
+            editor.image->GetPixel(36, 30, &center);
+            valid = valid && center.GetR() == 255 && !editor.dirty && !image_editor::enabled(image_editor::Undo);
+            image_editor::activate(image_editor::Redo);
+            image_editor::activate(image_editor::Redo);
+            editor.image->GetPixel(36, 30, &center);
+            editor.image->GetPixel(3, 3, &coveredPixel);
+            valid = valid && center.GetValue() == originalInk.GetValue() &&
+                    coveredPixel.GetR() > 115 && coveredPixel.GetR() < 145;
+            image_editor::applyText({3, 38}, L"New");
+            valid = valid && !image_editor::enabled(image_editor::Redo);
+            const RECT &brushButton = editor.buttons[image_editor::Freehand];
+            valid = valid && brushButton.right < editor.buttons[image_editor::Outline].left;
+            image_editor::activate(image_editor::Freehand);
+            auto beforeBrush = editor.revision;
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(59, 9));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(73, 9));
+            UpdateWindow(editor.window);
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(73, 28));
+            UpdateWindow(editor.window);
+            auto renderedBrush = editor.gestureRaster.get();
+            valid = valid && renderedBrush && editor.gestureRasterSamples == editor.brushPath.size();
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, canvasPoint(73, 28));
+            valid = valid && editor.image.get() == renderedBrush && !editor.gestureRaster;
+            Color brushHorizontal, brushVertical;
+            editor.image->GetPixel(66, 9, &brushHorizontal);
+            editor.image->GetPixel(73, 19, &brushVertical);
+            auto chosenColor = image_editor::annotationColor().GetValue();
+            valid = valid && brushHorizontal.GetValue() == chosenColor && brushVertical.GetValue() == chosenColor;
+            auto ink = image_editor::annotationColor();
+            int solidPixels = 0;
+            for (int y = 5; y <= 13; ++y) {
+                Color pixel;
+                editor.image->GetPixel(66, y, &pixel);
+                solidPixels += pixel.GetValue() == chosenColor;
+                valid = valid && pixel.GetR() >= ink.GetR() && pixel.GetG() >= ink.GetG() && pixel.GetB() >= ink.GetB();
+            }
+            Color cap, capCorner;
+            editor.image->GetPixel(57, 9, &cap);
+            editor.image->GetPixel(56, 6, &capCorner);
+            valid = valid && solidPixels >= 4 && cap.GetValue() == chosenColor && capCorner.GetR() == 255;
+            image_editor::activate(image_editor::Undo);
+            editor.image->GetPixel(66, 9, &brushHorizontal);
+            editor.image->GetPixel(73, 19, &brushVertical);
+            valid = valid && editor.revision == beforeBrush && brushHorizontal.GetR() == 255 &&
+                    brushVertical.GetR() == 255;
+            image_editor::activate(image_editor::Redo);
+            editor.image->GetPixel(73, 19, &brushVertical);
+            valid = valid && brushVertical.GetValue() == chosenColor;
+            HGLOBAL edited = image_editor::exportImage();
+            auto editedHeader = edited ? static_cast<const BITMAPINFOHEADER *>(GlobalLock(edited)) : nullptr;
+            if (!editedHeader) return 18;
+            auto editedBytes = reinterpret_cast<const BYTE *>(editedHeader + 1);
+            valid = valid && editedHeader->biWidth == 80 && editedHeader->biHeight == 60 &&
+                    editedBytes[4 * ((59 - 30) * 80 + 36)] == originalInk.GetB() &&
+                    editedBytes[4 * ((59 - 30) * 80 + 36) + 2] == originalInk.GetR();
+            GlobalUnlock(edited);
+            GlobalFree(edited);
+            for (auto tool : {image_editor::Outline, image_editor::Solid, image_editor::Circle,
+                              image_editor::Line, image_editor::Arrow, image_editor::Mosaic}) {
+                image_editor::activate(tool);
+                const auto before = editor.revision;
+                SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(8, 8));
+                SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(46, 26));
+                UpdateWindow(editor.window);
+                SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(32, 24));
+                UpdateWindow(editor.window);
+                auto rendered = editor.gestureRaster.get();
+                SendMessageW(editor.window, WM_LBUTTONUP, 0, canvasPoint(32, 24));
+                valid = valid && rendered && editor.image.get() == rendered && editor.revision != before;
+                image_editor::activate(image_editor::Undo);
+                valid = valid && editor.revision == before;
+            }
+            image_editor::activate(image_editor::Translate);
+            valid = valid && editor.picker == image_editor::Picker::Translation && IsWindowVisible(editor.pickerWindow);
+            constexpr int choiceY = paletteEdge + image_editor::translationRowHeight + 8;
+            valid = valid && image_editor::translationItemAt({paletteEdge + 4, choiceY}) == 1 &&
+                    image_editor::translationItemAt({0, 0}) < 0;
+            SendMessageW(editor.pickerWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(paletteEdge + 4, choiceY));
+            valid = valid && editor.picker == image_editor::Picker::None && editor.panelVisible &&
+                    editor.outputTitle == L"译文 · 中译英";
+            image_editor::activate(image_editor::Done);
+            valid = valid && capture_cards::cards.size() == 1 && !editor.dirty &&
+                    capture_cards::cards.front()->source.cx == 80;
+        }
+        image_editor::shutdown();
+        capture_cards::shutdown();
         Gdiplus::GdiplusShutdown(graphicsToken);
         RECT work{-1920, 0, 0, 1040};
         for (RECT area : {RECT{-1900, 10, -1500, 210}, RECT{-300, 700, -10, 1025},
@@ -1391,14 +2170,51 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                 !GetWindowTextLengthW(translation_panel::content) &&
                 !SendMessageW(translation_panel::content, EM_CANUNDO, 0, 0);
         ownerProc(testOwner, translationDone, 0, 0);
+        owner = testOwner;
+        overlay = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0,
+                                  owner, nullptr, app, nullptr);
+        if (!overlay) return 17;
+        run(Region);
+        selection = {0, 0, width, height};
+        frameProc(overlay, WM_SETCURSOR, 0, HTCLIENT);
+        valid = valid && stage == Stage::Selecting && GetCursor() == LoadCursorW(nullptr, IDC_CROSS);
+        hotkeyIds[2] = 444;
+        ownerProc(owner, WM_HOTKEY, 444, 0);
+        frameProc(overlay, WM_SETCURSOR, 0, HTCLIENT);
+        valid = valid && stage == Stage::Selecting && extractingSelection && GetCursor() == extractCursor;
+        frameProc(overlay, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        frameProc(overlay, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(170, 80));
+        frameProc(overlay, WM_LBUTTONUP, 0, MAKELPARAM(170, 80));
+        valid = valid && stage == Stage::Recognizing && extractingSelection &&
+                IsWindowVisible(overlay) && !IsRectEmpty(&loadingBounds) &&
+                !IsWindowVisible(translation_panel::window) && translationWorker.joinable();
+        frameProc(overlay, WM_KEYDOWN, VK_ESCAPE, 0);
+        valid = valid && stage == Stage::Idle && !IsWindowVisible(overlay) && IsRectEmpty(&loadingBounds);
+        if (translationWorker.joinable()) translationWorker.join();
+        workerReady = false;
+        valid = valid && workerClipboard;
+        cancelEvent.close();
+        KillTimer(owner, translationTimer);
+        stage = Stage::Recognizing;
+        loadingBounds = {10, 10, 134, 48};
+        ShowWindow(overlay, SW_SHOWNOACTIVATE);
+        workerClipboard = workerReady = true;
+        workerCompleted = false;
+        workerRevision = revision;
+        translationWorker = std::thread([] {});
+        ownerProc(owner, translationDone, 0, 0);
+        valid = valid && stage == Stage::Idle && !IsWindowVisible(overlay) && IsRectEmpty(&loadingBounds);
+        hotkeyIds[2] = 0;
+        DestroyWindow(overlay);
+        overlay = owner = nullptr;
         DestroyWindow(testOwner);
         home=CreateDialogParamW(app,MAKEINTRESOURCEW(201),nullptr,homeProc,0);
         if(!home)return 9;
         auto shown=[&](int id){return (GetWindowLongPtrW(GetDlgItem(home,id),GWL_STYLE)&WS_VISIBLE)!=0;};
-        valid=valid && shown(210) && !shown(110) && !shown(308);
+        valid=valid && shown(210) && !shown(110) && !shown(308) && !shown(116);
         SendMessageW(home,WM_COMMAND,213,0);
-        valid=valid && !shown(210) && shown(110) && shown(308);
-        selectShortcut(home,1,defaults[0]);selectShortcut(home,0,defaults[0]);
+        valid=valid && !shown(210) && shown(110) && shown(308) && shown(116) && shown(117);
+        selectShortcut(home,2,defaults[0]);
         SendMessageW(home,WM_COMMAND,115,0);
         wchar_t status[100]{};
         GetDlgItemTextW(home,309,status,100);
@@ -1410,6 +2226,13 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         if(RegCreateKeyExW(HKEY_CURRENT_USER,tempPath.c_str(),0,nullptr,REG_OPTION_VOLATILE,
                            KEY_READ|KEY_WRITE,nullptr,&testKey,&disposition)!=ERROR_SUCCESS ||
            disposition!=REG_CREATED_NEW_KEY)return 10;
+        DWORD legacy = MAKELONG(defaults[2], defaults[1]);
+        WORD migrated[shortcutCount] = {defaults[0], defaults[1], defaults[2]};
+        valid = valid && RegSetValueExW(testKey, L"Shortcuts", 0, REG_DWORD,
+                                        reinterpret_cast<const BYTE *>(&legacy), sizeof(legacy)) == ERROR_SUCCESS;
+        readShortcuts(tempPath.c_str(), migrated);
+        valid = valid && migrated[0] == defaults[2] && migrated[1] == defaults[1] &&
+                migrated[2] == MAKEWORD('T', MOD_CONTROL | MOD_ALT);
         toggleStartup(home,tempPath.c_str());
         wchar_t launch[MAX_PATH+32]{},file[MAX_PATH]{};
         DWORD launchSize=sizeof(launch);
@@ -1463,8 +2286,11 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
     RegisterClassW(&wc);
     reader = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"SCREEN", WS_POPUP, 0, 0, 0, 0,
                              owner, nullptr, app, nullptr);
-    if (!owner || !overlay || !reader || !translation_panel::create(app,overlay))
+    if (!owner || !overlay || !reader || !translation_panel::create(app,overlay) ||
+        !capture_cards::registerWindow(app) ||
+        !image_editor::create(app, {workbenchScreenshot, workbenchNewImage, finishWorkbench}))
         return 2;
+    capture_cards::editDocument = editCaptureCard;
     tray.cbSize = sizeof(tray);
     tray.hWnd = owner;
     tray.uID = 1;
@@ -1479,14 +2305,19 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
     loadShortcuts();
     home=CreateDialogParamW(app,MAKEINTRESOURCEW(201),nullptr,homeProc,0);
     if(!home){fail(L"无法创建 SCREEN 首页。");return 3;}
+    const HRESULT ole = OleInitialize(nullptr);
     if(wcscmp(args,L"--background")!=0)openPage(false);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (image_editor::handleHistoryShortcut(msg)) continue;
         if(IsWindowVisible(home) && IsDialogMessageW(home,&msg))continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     closeFrame();
+    image_editor::shutdown();
+    capture_cards::shutdown();
+    if (SUCCEEDED(ole)) OleUninitialize();
     if (translationWorker.joinable()) translationWorker.join();
     KillTimer(owner, translationTimer);
     cancelEvent.close();

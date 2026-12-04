@@ -55,7 +55,7 @@ void toggleStartup(HWND wnd,const wchar_t *keyPath=startupKey) {
 void switchPage(HWND wnd,bool settings) {
     settingsPage=settings;
     for(int id:{210,216,217})ShowWindow(GetDlgItem(wnd,id),settings?SW_HIDE:SW_SHOW);
-    for(int id:{301,302,303,304,305,306,307,308,309,310,311,110,111,112,113,114,115})
+    for(int id:{301,302,303,304,305,306,307,308,309,310,311,312,110,111,112,113,114,115,116,117})
         ShowWindow(GetDlgItem(wnd,id),settings?SW_SHOW:SW_HIDE);
     if(settings){
         SetDlgItemTextW(wnd,311,hideHomeOnCapture?L"已开启":L"已关闭");

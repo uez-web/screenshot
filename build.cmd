@@ -5,9 +5,16 @@ call "%~dp0msvc-env.cmd"
 if errorlevel 1 exit /b 1
 if not exist build mkdir build
 if not exist build\offline mkdir build\offline
+set "SCREEN_CMAKE=cmake.exe"
+where cmake.exe >nul 2>nul
+if errorlevel 1 set "SCREEN_CMAKE=%VSINSTALLDIR%Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+"%SCREEN_CMAKE%" -S src\qr -B build\qr-build -A x64 "-DSCREEN_OFFLINE_DIR=%CD%\build\offline"
+if errorlevel 1 exit /b 1
+"%SCREEN_CMAKE%" --build build\qr-build --config Release --target screen-qr --parallel
+if errorlevel 1 exit /b 1
 copy /y src\translate_local.py build\offline\translate_local.py >nul
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MT /DUNICODE /D_UNICODE src\windows_ocr.cpp /Fo:build\windows_ocr.obj /Fe:build\offline\screen-ocr.exe /link windowsapp.lib
+copy /y src\ocr_local.py build\offline\ocr_local.py >nul
 if errorlevel 1 exit /b 1
 rc /nologo /fo build\settings.res src\settings.rc
 if errorlevel 1 exit /b 1

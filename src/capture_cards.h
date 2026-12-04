@@ -1,0 +1,1016 @@
+#pragma once
+
+namespace capture_cards {
+enum class Motion { None, Entering, Leaving };
+
+struct Card {
+    HWND window{};
+    HWND shadow{};
+    SIZE shadowSize{};
+    HGLOBAL image{};
+    HMONITOR monitor{};
+    SIZE source{};
+    SIZE renderedSize{};
+    SIZE blurredSize{};
+    std::vector<DWORD> blurredPreview;
+    bool pinned{};
+    bool manuallyPositioned{};
+    bool movingPin{};
+    double pinScale{};
+    bool hovered{};
+    int hotButton{-1};
+    int pressedButton{-1};
+    int feedbackButton{-1};
+    ULONGLONG feedbackStart{};
+    bool dragArmed{};
+    POINT dragOrigin{};
+    POINT screenDragOrigin{};
+    RECT layout{};
+    Motion motion{};
+    ULONGLONG motionStart{};
+    ~Card() { if (image) GlobalFree(image); }
+};
+
+inline std::vector<std::shared_ptr<Card>> cards;
+inline void (*editDocument)(Card &){};
+inline std::unordered_map<HMONITOR, size_t> previewOffset;
+inline constexpr wchar_t className[] = L"ScreenCaptureCard";
+inline constexpr int margin = 16;
+inline constexpr int gap = 16;
+inline constexpr int minHeight = 80;
+inline constexpr int pinnedWidth = 500;
+inline constexpr int pinnedMaxHeight = 343;
+inline constexpr int shadowMargin = 9;
+inline constexpr UINT_PTR motionTimer = 1;
+inline constexpr UINT_PTR feedbackTimer = 2;
+inline constexpr UINT_PTR pinDragTimer = 3;
+inline constexpr int feedbackPulseMs = 260;
+inline constexpr int feedbackHoldMs = 1150;
+inline constexpr int enterMs = 340;
+inline constexpr int leaveMs = 290;
+inline std::wstring dragDirectory;
+inline std::vector<std::wstring> droppedFiles;
+inline unsigned dragSequence{};
+
+class ImageDropSource final : public IDropSource {
+    ULONG references = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IDropSource)) return E_NOINTERFACE;
+        *result = static_cast<IDropSource *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto remaining = --references;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
+        if (escape) return DRAGDROP_S_CANCEL;
+        return keys & MK_LBUTTON ? S_OK : DRAGDROP_S_DROP;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+};
+
+inline bool prepareDragDirectory() {
+    if (!dragDirectory.empty()) return true;
+    wchar_t temporary[MAX_PATH]{}, suffix[40]{};
+    GUID guid{};
+    DWORD length = GetTempPathW(ARRAYSIZE(temporary), temporary);
+    if (!length || length >= ARRAYSIZE(temporary) ||
+        FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, suffix, ARRAYSIZE(suffix))) return false;
+    auto path = std::wstring(temporary) + L"SCREEN-" + suffix;
+    if (!CreateDirectoryW(path.c_str(), nullptr)) return false;
+    dragDirectory = std::move(path);
+    return true;
+}
+
+inline HRESULT fileDropData(const wchar_t *path, IDataObject **data) {
+    PIDLIST_ABSOLUTE item = nullptr;
+    HRESULT result = SHParseDisplayName(path, nullptr, &item, 0, nullptr);
+    if (SUCCEEDED(result)) {
+        PIDLIST_ABSOLUTE folder = ILCloneFull(item);
+        if (folder && ILRemoveLastID(folder)) {
+            PCUITEMID_CHILD child = ILFindLastID(item);
+            result = SHCreateDataObject(folder, 1, &child, nullptr, IID_PPV_ARGS(data));
+        } else {
+            result = E_FAIL;
+        }
+        CoTaskMemFree(folder);
+    }
+    CoTaskMemFree(item);
+    return result;
+}
+
+inline HRESULT dragImage(const Card &card) {
+    if (!prepareDragDirectory()) return E_FAIL;
+    auto path = dragDirectory + L"\\SCREEN-" + std::to_wstring(++dragSequence) + L".png";
+    if (!savePng(card.image, path.c_str())) return E_FAIL;
+
+    IDataObject *data = nullptr;
+    HRESULT result = fileDropData(path.c_str(), &data);
+    if (SUCCEEDED(result)) {
+        // Confirm the destination can request a regular file attachment.
+        FORMATETC files{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        result = data->QueryGetData(&files);
+    }
+    DWORD effect = DROPEFFECT_NONE;
+    if (SUCCEEDED(result)) {
+        auto source = new (std::nothrow) ImageDropSource;
+        result = source ? DoDragDrop(data, source, DROPEFFECT_COPY, &effect) : E_OUTOFMEMORY;
+        if (source) source->Release();
+    }
+    if (data) data->Release();
+    if (result == DRAGDROP_S_DROP && (effect & DROPEFFECT_COPY))
+        droppedFiles.push_back(std::move(path));
+    else
+        DeleteFileW(path.c_str());
+    return result;
+}
+
+inline RECT workArea(HMONITOR monitor) {
+    MONITORINFO info{sizeof(info)};
+    GetMonitorInfoW(monitor, &info);
+    return info.rcWork;
+}
+
+inline void updateShadow(Card &card, int x, int y, int w, int h, bool raise) {
+    if (!card.shadow) return;
+    SIZE size{w + 2 * shadowMargin, h + 2 * shadowMargin};
+    x -= shadowMargin;
+    y -= shadowMargin - 2;
+    if (size.cx != card.shadowSize.cx || size.cy != card.shadowSize.cy) {
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+        HDC dc = CreateCompatibleDC(nullptr);
+        void *storage = nullptr;
+        HBITMAP surface = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &storage, nullptr, 0);
+        auto previous = dc && surface ? SelectObject(dc, surface) : nullptr;
+        if (previous && storage) {
+            auto alphaPixels = static_cast<DWORD *>(storage);
+            constexpr int radius = 10;
+            for (int row = 0; row < size.cy; ++row) {
+                int dy = std::max(0, std::abs(row - int(size.cy / 2)) - h / 2 + radius);
+                for (int col = 0; col < size.cx; ++col) {
+                    int dx = std::max(0, std::abs(col - int(size.cx / 2)) - w / 2 + radius);
+                    float distance = std::max(0.0f, std::sqrt(float(dx * dx + dy * dy)) - radius);
+                    float opacity = std::max(0.0f, 1.0f - distance / shadowMargin);
+                    alphaPixels[size_t(row) * size.cx + col] = DWORD(82 * opacity * opacity) << 24;
+                }
+            }
+            POINT source{};
+            POINT position{x, y};
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            if (UpdateLayeredWindow(card.shadow, nullptr, &position, &size, dc, &source, 0, &blend, ULW_ALPHA))
+                card.shadowSize = size;
+            SelectObject(dc, previous);
+        }
+        if (surface) DeleteObject(surface);
+        if (dc) DeleteDC(dc);
+    }
+    if (card.shadowSize.cx == size.cx && card.shadowSize.cy == size.cy) {
+        SetWindowPos(card.shadow, HWND_TOPMOST, x, y, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | (raise ? 0 : SWP_NOZORDER));
+    }
+}
+
+inline double motionProgress(Motion motion, double t) {
+    if (motion == Motion::Entering) {
+        double q = t - 1.0;
+        return 1.0 + 1.55 * q * q * q + 0.55 * q * q;
+    }
+    return t * t * (1.9 * t - 0.9);
+}
+
+inline void clipAtScreenEdge(HWND wnd, int w, int h, int left, int right) {
+    if (left <= 0 && right >= w) {
+        RECT existing{};
+        if (GetWindowRgnBox(wnd, &existing) != ERROR) SetWindowRgn(wnd, nullptr, TRUE);
+        return;
+    }
+    int start = std::clamp(left, 0, w);
+    int end = std::clamp(right, start, w);
+    HRGN bounds = CreateRectRgn(start, 0, end, h);
+    if (bounds && !SetWindowRgn(wnd, bounds, TRUE)) DeleteObject(bounds);
+}
+
+inline void render(Card &card, HDC dc, RECT r, POINT *position = nullptr);
+
+inline void place(Card &card, bool raise = true) {
+    RECT r = card.layout;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    int x = r.left;
+    RECT area = workArea(card.monitor);
+    bool moving = card.motion != Motion::None;
+    if (moving) {
+        int duration = card.motion == Motion::Entering ? enterMs : leaveMs;
+        double t = std::min(1.0, double(GetTickCount64() - card.motionStart) / duration);
+        double progress = motionProgress(card.motion, t);
+        int distance = card.pinned && card.manuallyPositioned
+                           ? std::max(w, int(area.right - r.left)) + shadowMargin
+                           : w + margin + shadowMargin;
+        int offset = int(std::lround(distance * (card.motion == Motion::Entering ? 1.0 - progress : progress)));
+        x += card.pinned ? offset : -offset;
+    }
+    if (card.renderedSize.cx != w || card.renderedSize.cy != h) {
+        POINT destination{x, r.top};
+        render(card, nullptr, {0, 0, w, h}, &destination);
+    }
+    updateShadow(card, x, r.top, w, h, raise);
+    SetWindowPos(card.window, HWND_TOPMOST, x, r.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | (raise ? 0 : SWP_NOZORDER));
+    clipAtScreenEdge(card.window, w, h, moving && !card.pinned ? area.left - x : 0,
+                     moving && card.pinned ? area.right - x : w);
+    if (card.shadow) {
+        int shadowWidth = w + 2 * shadowMargin;
+        int shadowX = x - shadowMargin;
+        clipAtScreenEdge(card.shadow, shadowWidth, h + 2 * shadowMargin,
+                         moving && !card.pinned ? area.left - shadowX : 0,
+                         moving && card.pinned ? area.right - shadowX : shadowWidth);
+    }
+}
+
+inline void raisePinnedCards() {
+    for (bool positioned : {false, true}) {
+        for (const auto &card : cards) {
+            if (!card->pinned || card->manuallyPositioned != positioned || !IsWindowVisible(card->window))
+                continue;
+            constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            if (card->shadow) SetWindowPos(card->shadow, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(card->window, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+inline bool startMotion(Card &card, Motion motion) {
+    if (!SetTimer(card.window, motionTimer, USER_TIMER_MINIMUM, nullptr)) return false;
+    card.motion = motion;
+    card.motionStart = GetTickCount64();
+    return true;
+}
+
+inline void arrange(HMONITOR monitor) {
+    RECT area = workArea(monitor);
+    int available = area.bottom - area.top - 2 * margin;
+    int availableWidth = area.right - area.left - 2 * margin;
+    if (availableWidth < 1 || available < 1) return;
+    size_t capacity = size_t(std::max(1, (available + gap) / (minHeight + gap)));
+    std::vector<Card *> left, right;
+    for (const auto &card : cards)
+        if (card->monitor == monitor && !card->manuallyPositioned)
+            (card->pinned ? right : left).push_back(card.get());
+
+    size_t maximumOffset = left.size() - std::min(left.size(), capacity);
+    size_t offset = std::min(previewOffset[monitor], maximumOffset);
+    previewOffset[monitor] = offset;
+    auto column = [&](const std::vector<Card *> &list, bool pinned, size_t start) {
+        size_t end = std::min(list.size(), start + capacity);
+        int count = int(end - start);
+        if (!count) return;
+        int w = std::min(pinned ? pinnedWidth : 270, availableWidth);
+        int maxHeight = std::min(pinned ? pinnedMaxHeight : 250, (available - (count - 1) * gap) / count);
+        int y = pinned ? area.top + margin : area.bottom - margin;
+        int x = pinned ? area.right - margin - w : area.left + margin;
+        for (size_t i = 0; i < list.size(); ++i) {
+            Card &card = *list[i];
+            if (i < start || i >= end) {
+                card.hovered = false;
+                card.hotButton = -1;
+                card.layout = {};
+                ShowWindow(card.window, SW_HIDE);
+                if (card.shadow) ShowWindow(card.shadow, SW_HIDE);
+                continue;
+            }
+            int h = std::clamp(MulDiv(w, card.source.cy, card.source.cx), std::min(minHeight, maxHeight), maxHeight);
+            int top = pinned ? y : y - h;
+            card.layout = {x, top, x + w, top + h};
+            place(card);
+            InvalidateRect(card.window, nullptr, FALSE);
+            y += pinned ? h + gap : -h - gap;
+        }
+    };
+    column(left, false, maximumOffset - offset);
+    column(right, true, 0);
+    raisePinnedCards();
+}
+
+inline void movePin(Card &card, POINT cursor) {
+    if (!card.movingPin) {
+        if (std::abs(cursor.x - card.screenDragOrigin.x) < GetSystemMetrics(SM_CXDRAG) &&
+            std::abs(cursor.y - card.screenDragOrigin.y) < GetSystemMetrics(SM_CYDRAG)) return;
+        KillTimer(card.window, motionTimer);
+        card.motion = Motion::None;
+        card.manuallyPositioned = card.movingPin = true;
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+    }
+    LONG x = cursor.x - card.dragOrigin.x, y = cursor.y - card.dragOrigin.y;
+    if (x == card.layout.left && y == card.layout.top) return;
+    OffsetRect(&card.layout, x - card.layout.left, y - card.layout.top);
+    place(card, false);
+}
+
+inline void keepPinOnScreen(Card &card) {
+    RECT area = workArea(card.monitor);
+    LONG w = card.layout.right - card.layout.left, h = card.layout.bottom - card.layout.top;
+    LONG x = std::clamp(card.layout.left, area.left, std::max(area.left, area.right - w));
+    LONG y = std::clamp(card.layout.top, area.top, std::max(area.top, area.bottom - h));
+    OffsetRect(&card.layout, x - card.layout.left, y - card.layout.top);
+    place(card);
+}
+
+inline void finishPinDrag(Card &card) {
+    KillTimer(card.window, pinDragTimer);
+    card.dragArmed = false;
+    if (!card.movingPin) return;
+    card.movingPin = false;
+    auto previous = card.monitor;
+    card.monitor = MonitorFromRect(&card.layout, MONITOR_DEFAULTTONEAREST);
+    keepPinOnScreen(card);
+    arrange(previous);
+}
+
+inline void resizePin(Card &card, POINT cursor, int newWidth, int newHeight, double scale) {
+    RECT r = card.layout;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 1 || h < 1 || (newWidth == w && newHeight == h && card.pinScale == scale)) return;
+    LONG x = cursor.x - MulDiv(cursor.x - r.left, newWidth, w);
+    LONG y = cursor.y - MulDiv(cursor.y - r.top, newHeight, h);
+    bool wasPositioned = card.manuallyPositioned;
+    card.manuallyPositioned = true;
+    card.pinScale = scale;
+    card.layout = {x, y, x + newWidth, y + newHeight};
+    auto entry = std::find_if(cards.begin(), cards.end(), [&](const auto &item) { return item.get() == &card; });
+    if (entry != cards.end()) std::rotate(entry, entry + 1, cards.end());
+    keepPinOnScreen(card);
+    if (newWidth == w && newHeight == h) InvalidateRect(card.window, nullptr, FALSE);
+    if (!wasPositioned) arrange(card.monitor);
+}
+
+inline void zoomPin(Card &card, POINT cursor, int wheelDelta) {
+    if (card.motion != Motion::None || card.dragArmed || !wheelDelta) return;
+    RECT area = workArea(card.monitor), r = card.layout;
+    int limitW = area.right - area.left, limitH = area.bottom - area.top;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 1 || h < 1 || limitW < 1 || limitH < 1) return;
+    double current = card.pinScale > 0 ? card.pinScale :
+                     std::min(double(w) / card.source.cx, double(h) / card.source.cy);
+    double minimum = std::min(1.0, std::min(160.0 / card.source.cx, double(minHeight) / card.source.cy));
+    double maximum = std::max({1.0, current, std::min(double(limitW) / card.source.cx,
+                                                      double(limitH) / card.source.cy)});
+    double scale = std::clamp(current * std::pow(1.14, double(wheelDelta) / WHEEL_DELTA), minimum, maximum);
+    double factor = scale / current;
+    int newW = int(std::lround(std::max(w * factor, card.source.cx * scale)));
+    int newH = int(std::lround(std::max(h * factor, card.source.cy * scale)));
+    resizePin(card, cursor, std::clamp(newW, std::min(160, limitW), limitW),
+              std::clamp(newH, std::min(minHeight, limitH), limitH), scale);
+}
+
+inline void resetPinZoom(Card &card) {
+    RECT area = workArea(card.monitor), r = card.layout;
+    LONG limitW = area.right - area.left, limitH = area.bottom - area.top;
+    if (card.motion != Motion::None || limitW < 1 || limitH < 1) return;
+    resizePin(card, {(r.left + r.right) / 2, (r.top + r.bottom) / 2},
+              std::clamp(card.source.cx, std::min(160L, limitW), limitW),
+              std::clamp(card.source.cy, std::min(LONG(minHeight), limitH), limitH), 1.0);
+}
+
+inline void close(Card &card) {
+    auto monitor = card.monitor;
+    DestroyWindow(card.window);
+    if (card.shadow) DestroyWindow(card.shadow);
+    auto entry = std::find_if(cards.begin(), cards.end(), [&](const auto &item) { return item.get() == &card; });
+    if (entry != cards.end()) cards.erase(entry);
+    arrange(monitor);
+}
+
+inline void requestClose(Card &card) {
+    if (card.motion == Motion::Leaving) return;
+    if (!IsWindowVisible(card.window) || !startMotion(card, Motion::Leaving)) {
+        close(card);
+        return;
+    }
+    card.hovered = false;
+    InvalidateRect(card.window, nullptr, FALSE);
+}
+
+inline void pin(Card &card) {
+    if (!card.pinned) {
+        RECT area = workArea(card.monitor);
+        int count = 1;
+        for (const auto &item : cards)
+            if (item->pinned && !item->manuallyPositioned && item->monitor == card.monitor) ++count;
+        if (count * minHeight + (count - 1) * gap + 2 * margin > area.bottom - area.top) {
+            MessageBoxW(card.window, L"右侧已排满，请关闭一张置顶截图后再试。", L"SCREEN", MB_OK);
+            return;
+        }
+    }
+    card.pinned = !card.pinned;
+    card.manuallyPositioned = false;
+    card.pinScale = 0;
+    KillTimer(card.window, motionTimer);
+    card.motion = Motion::None;
+    startMotion(card, Motion::Entering);
+    card.hovered = false;
+    auto entry = std::find_if(cards.begin(), cards.end(), [&](const auto &item) { return item.get() == &card; });
+    if (entry != cards.end()) std::rotate(entry, entry + 1, cards.end());
+    if (!card.pinned) previewOffset[card.monitor] = 0;
+    arrange(card.monitor);
+    InvalidateRect(card.window, nullptr, FALSE);
+}
+
+inline bool copy(const Card &card) {
+    SIZE_T size = GlobalSize(card.image);
+    HGLOBAL duplicate = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (!duplicate) return false;
+    const void *src = GlobalLock(card.image);
+    void *dst = GlobalLock(duplicate);
+    if (src && dst) memcpy(dst, src, size);
+    if (dst) GlobalUnlock(duplicate);
+    if (src) GlobalUnlock(card.image);
+    bool success = false;
+    if (src && dst && OpenClipboard(card.window)) {
+        success = EmptyClipboard() && SetClipboardData(CF_DIB, duplicate);
+        CloseClipboard();
+    }
+    if (!success) GlobalFree(duplicate);
+    return success;
+}
+
+enum Action { Close, Pin, Edit, Upload, Copy, Save, Zoom, ActionCount };
+inline constexpr int cornerSize = 30;
+inline constexpr int actionWidth = 84;
+inline constexpr int actionHeight = 32;
+inline constexpr int actionGap = 6;
+
+inline RECT zoomBadge(RECT r) {
+    LONG x = (r.right - 52) / 2;
+    return {x, 7, x + 52, 31};
+}
+
+inline SIZE fittedPreview(SIZE source, RECT r, double scale = 0.0) {
+    if (scale > 0)
+        return {std::max(1L, std::lround(source.cx * scale)), std::max(1L, std::lround(source.cy * scale))};
+    int w = r.right, h = MulDiv(w, source.cy, source.cx);
+    if (h > r.bottom) {
+        h = r.bottom;
+        w = MulDiv(h, source.cx, source.cy);
+    }
+    return {std::max(1, w), std::max(1, h)};
+}
+
+inline std::wstring zoomLabel(SIZE source, RECT r, double scale = 0.0) {
+    SIZE visible = fittedPreview(source, r, scale);
+    long percent = scale > 0 ? std::lround(scale * 100) :
+                   std::min(MulDiv(visible.cx, 100, source.cx), MulDiv(visible.cy, 100, source.cy));
+    return percent ? std::to_wstring(percent) + L"%" : L"<1%";
+}
+
+inline RECT button(Action action, RECT r) {
+    if (action == Zoom) return zoomBadge(r);
+    constexpr int edge = 7;
+    int x = edge, y = edge;
+    if (action == Pin || action == Upload) x = r.right - edge - cornerSize;
+    if (action == Edit || action == Upload) y = r.bottom - edge - cornerSize;
+    if (action == Copy || action == Save) {
+        x = (r.right - actionWidth) / 2;
+        y = (r.bottom - 2 * actionHeight - actionGap) / 2;
+        if (action == Save) y += actionHeight + actionGap;
+        return {x, y, x + actionWidth, y + actionHeight};
+    }
+    return {x, y, x + cornerSize, y + cornerSize};
+}
+
+inline int hitButton(const Card &card, RECT layout, POINT point) {
+    for (int i = 0; i < ActionCount; ++i) {
+        if (card.pinned ? (i != Close && i != Pin && i != Zoom) : i == Zoom) continue;
+        auto bounds = button(static_cast<Action>(i), layout);
+        if (PtInRect(&bounds, point)) return i;
+    }
+    return -1;
+}
+
+inline bool enabledButton(int index) {
+    return index >= 0 && index != Upload && (index != Edit || editDocument);
+}
+
+inline void showFeedback(Card &card, Action action) {
+    card.feedbackButton = action;
+    card.feedbackStart = GetTickCount64();
+    if (!SetTimer(card.window, feedbackTimer, USER_TIMER_MINIMUM, nullptr))
+        card.feedbackButton = -1;
+    InvalidateRect(card.window, nullptr, FALSE);
+}
+
+inline float buttonScale(const Card &card, int index) {
+    if (card.pressedButton == index && card.hotButton == index) return 0.94f;
+    if (card.feedbackButton != index) return 1.0f;
+    double t = std::min(1.0, double(GetTickCount64() - card.feedbackStart) / feedbackPulseMs);
+    return float(1.0 + 0.08 * std::sin(3.141592653589793 * t) * (1.0 - t));
+}
+
+inline void drawScaledImage(Gdiplus::Graphics &graphics, Gdiplus::Bitmap &image,
+                            const Gdiplus::Rect &target) {
+    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    Gdiplus::ImageAttributes edges;
+    edges.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    graphics.DrawImage(&image, target, 0, 0, image.GetWidth(), image.GetHeight(),
+                       Gdiplus::UnitPixel, &edges);
+}
+
+inline void paintPreview(const Card &card, HDC dc, RECT r) {
+    FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    auto image = static_cast<const BITMAPINFOHEADER *>(GlobalLock(card.image));
+    if (image) {
+        SIZE visible = fittedPreview(card.source, r, card.pinScale);
+        {
+            int stride = card.source.cx * 4;
+            auto data = reinterpret_cast<const BYTE *>(image + 1) + size_t(card.source.cy - 1) * stride;
+            Gdiplus::Bitmap source(card.source.cx, card.source.cy, -stride, PixelFormat32bppARGB,
+                                   const_cast<BYTE *>(data));
+            Gdiplus::Graphics graphics(dc);
+            drawScaledImage(graphics, source, {(r.right - visible.cx) / 2, (r.bottom - visible.cy) / 2,
+                                               int(visible.cx), int(visible.cy)});
+        }
+        GlobalUnlock(card.image);
+    }
+}
+
+inline void gaussianPass(const DWORD *source, DWORD *dest, int w, int h, bool horizontal) {
+    constexpr int weights[] = {4, 6, 9, 12, 15, 19, 22, 25, 28, 30, 31,
+                               30, 28, 25, 22, 19, 15, 12, 9, 6, 4};
+    constexpr int radius = int(ARRAYSIZE(weights) / 2), divisor = 371;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            unsigned red = 0, green = 0, blue = 0;
+            for (int k = -radius; k <= radius; ++k) {
+                int sx = horizontal ? std::clamp(x + k, 0, w - 1) : x;
+                int sy = horizontal ? y : std::clamp(y + k, 0, h - 1);
+                DWORD color = source[size_t(sy) * w + sx];
+                unsigned weight = weights[k + radius];
+                blue += weight * (color & 255);
+                green += weight * ((color >> 8) & 255);
+                red += weight * ((color >> 16) & 255);
+            }
+            dest[size_t(y) * w + x] = ((red + divisor / 2) / divisor << 16) |
+                                     ((green + divisor / 2) / divisor << 8) |
+                                     ((blue + divisor / 2) / divisor);
+        }
+    }
+}
+
+inline bool paintBlurredPreview(Card &card, HDC dc, RECT r) {
+    int w = r.right, h = r.bottom;
+    if (w < 1 || h < 1) return false;
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+    if (card.blurredSize.cx != w || card.blurredSize.cy != h) {
+        void *storage = nullptr;
+        HDC preview = CreateCompatibleDC(dc);
+        HBITMAP dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &storage, nullptr, 0);
+        auto old = preview && dib ? SelectObject(preview, dib) : nullptr;
+        if (old && storage) {
+            paintPreview(card, preview, r);
+            GdiFlush();
+            std::vector<DWORD> horizontal(size_t(w) * h);
+            card.blurredPreview.resize(horizontal.size());
+            gaussianPass(static_cast<const DWORD *>(storage), horizontal.data(), w, h, true);
+            gaussianPass(horizontal.data(), card.blurredPreview.data(), w, h, false);
+            card.blurredSize = {w, h};
+            SelectObject(preview, old);
+        }
+        if (dib) DeleteObject(dib);
+        if (preview) DeleteDC(preview);
+        if (card.blurredSize.cx != w || card.blurredSize.cy != h) return false;
+    }
+    return SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, card.blurredPreview.data(),
+                            &info, DIB_RGB_COLORS) != 0;
+}
+
+inline void paintButtons(const Card &card, Gdiplus::Graphics &g, RECT r, POINT origin, float sampling) {
+    g.ScaleTransform(sampling, sampling);
+    g.TranslateTransform(float(-origin.x), float(-origin.y));
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    Gdiplus::SolidBrush veil(Gdiplus::Color(166, 15, 15, 15));
+    if (!card.pinned) g.FillRectangle(&veil, 0, 0, int(r.right), int(r.bottom));
+    Gdiplus::SolidBrush enabled(Gdiplus::Color(247, 247, 247));
+    Gdiplus::SolidBrush highlighted(Gdiplus::Color(218, 218, 218));
+    Gdiplus::SolidBrush disabled(Gdiplus::Color(173, 173, 173));
+    Gdiplus::SolidBrush ink(Gdiplus::Color(26, 26, 26));
+    Gdiplus::Pen pen(Gdiplus::Color(26, 26, 26), 1.6f);
+    Gdiplus::FontFamily fontFamily(L"Segoe UI");
+    Gdiplus::Font font(&fontFamily, 15, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    if (card.pinned) {
+        RECT badge = zoomBadge(r);
+        int diameter = badge.bottom - badge.top;
+        Gdiplus::GraphicsPath shape;
+        shape.AddArc(int(badge.left), int(badge.top), diameter, diameter, 90, 180);
+        shape.AddArc(int(badge.right) - diameter, int(badge.top), diameter, diameter, 270, 180);
+        shape.CloseFigure();
+        BYTE shade = card.pressedButton == Zoom ? 64 : (card.hotButton == Zoom ? 42 : 22);
+        Gdiplus::SolidBrush badgeBackground(Gdiplus::Color(218, shade, shade, shade));
+        g.FillPath(&badgeBackground, &shape);
+        auto label = zoomLabel(card.source, r, card.pinScale);
+        g.DrawString(label.c_str(), -1, &font,
+                     {float(badge.left), float(badge.top), float(badge.right - badge.left), float(diameter)},
+                     &format, &enabled);
+    }
+    for (int i = 0; i < ActionCount; ++i) {
+        if (i == Zoom) continue;
+        if (card.pinned && i != Close && i != Pin) continue;
+        auto action = static_cast<Action>(i);
+        auto b = button(action, r);
+        int w = b.right - b.left, h = b.bottom - b.top;
+        g.ResetTransform();
+        g.ScaleTransform(sampling, sampling);
+        float scale = buttonScale(card, i);
+        g.TranslateTransform(b.left - origin.x + (b.right - b.left) * (1.0f - scale) / 2,
+                             b.top - origin.y + (b.bottom - b.top) * (1.0f - scale) / 2);
+        g.ScaleTransform(scale, scale);
+        auto fill = !enabledButton(i) ? &disabled : (card.hotButton == i ? &highlighted : &enabled);
+        if (action == Copy || action == Save) {
+            Gdiplus::GraphicsPath pill;
+            pill.AddArc(0, 0, h, h, 90, 180);
+            pill.AddArc(w - h, 0, h, h, 270, 180);
+            pill.CloseFigure();
+            g.FillPath(fill, &pill);
+            bool success = card.feedbackButton == action;
+            if (success) {
+                Gdiplus::Point check[] = {{11, 16}, {15, 20}, {22, 12}};
+                g.DrawLines(&pen, check, ARRAYSIZE(check));
+            }
+            const wchar_t *label = action == Save ? (success ? L"Saved" : L"Save")
+                                                   : (success ? L"Copied" : L"Copy");
+            float labelInset = success ? 21.0f : 0.0f;
+            g.DrawString(label, -1, &font, Gdiplus::RectF(labelInset, 0, w - labelInset, float(h)),
+                         &format, &ink);
+            continue;
+        }
+        g.FillEllipse(fill, 0, 0, w, h);
+        float iconInset = (w - 24) / 2.0f;
+        g.TranslateTransform(iconInset, iconInset);
+        if (action == Close) {
+            g.DrawLine(&pen, 8, 8, 16, 16);
+            g.DrawLine(&pen, 16, 8, 8, 16);
+        } else if (action == Pin) {
+            Gdiplus::Point head[] = {{12,6},{18,12},{14,13},{12,16},{8,12},{11,10},{12,6}};
+            if (card.pinned) g.FillPolygon(&ink, head, ARRAYSIZE(head));
+            g.DrawLines(&pen, head, ARRAYSIZE(head));
+            g.DrawLine(&pen, 10, 14, 6, 18);
+        } else if (action == Edit) {
+            Gdiplus::Point pencil[] = {{7,17},{8,13},{14,7},{17,10},{11,16},{7,17}};
+            g.DrawLines(&pen, pencil, ARRAYSIZE(pencil));
+        } else {
+            Gdiplus::Point arrow[] = {{8,11},{12,7},{16,11}};
+            g.DrawLines(&pen, arrow, ARRAYSIZE(arrow));
+            g.DrawLine(&pen, 12, 7, 12, 15);
+            g.DrawLine(&pen, 7, 17, 17, 17);
+        }
+    }
+}
+
+inline DWORD averageSamples(const DWORD *top, const DWORD *bottom) {
+    DWORD redBlue = (top[0] & 0xff00ff) + (top[1] & 0xff00ff) +
+                    (bottom[0] & 0xff00ff) + (bottom[1] & 0xff00ff);
+    DWORD green = (top[0] & 0xff00) + (top[1] & 0xff00) +
+                  (bottom[0] & 0xff00) + (bottom[1] & 0xff00);
+    return (((redBlue + 0x020002) >> 2) & 0xff00ff) | (((green + 0x0200) >> 2) & 0xff00);
+}
+
+inline void paintSmoothRegion(const Card &card, DWORD *surface, RECT r, RECT region) {
+    if (!IntersectRect(&region, &region, &r)) return;
+    int w = region.right - region.left, h = region.bottom - region.top;
+    DWORD *origin = surface + size_t(region.top) * r.right + region.left;
+    int scaledWidth = w * 2, scaledHeight = h * 2;
+    std::vector<DWORD> samples(size_t(scaledWidth) * scaledHeight);
+    Gdiplus::Bitmap backdrop(w, h, r.right * 4, PixelFormat32bppRGB, reinterpret_cast<BYTE *>(origin));
+    Gdiplus::Bitmap oversampled(scaledWidth, scaledHeight, scaledWidth * 4, PixelFormat32bppRGB,
+                                reinterpret_cast<BYTE *>(samples.data()));
+    {
+        Gdiplus::Graphics g(&oversampled);
+        drawScaledImage(g, backdrop, {0, 0, scaledWidth, scaledHeight});
+        paintButtons(card, g, r, {region.left, region.top}, 2);
+        g.Flush(Gdiplus::FlushIntentionSync);
+    }
+    // Locking the bitmap also synchronizes GDI+ implementations that stage external pixels.
+    Gdiplus::Rect area(0, 0, scaledWidth, scaledHeight);
+    Gdiplus::BitmapData data{};
+    if (oversampled.LockBits(&area, Gdiplus::ImageLockModeRead, PixelFormat32bppRGB, &data) != Gdiplus::Ok)
+        return;
+    auto source = static_cast<const BYTE *>(data.Scan0);
+    for (int y = 0; y < h; ++y) {
+        auto top = reinterpret_cast<const DWORD *>(source + ptrdiff_t(2 * y) * data.Stride);
+        auto bottom = reinterpret_cast<const DWORD *>(reinterpret_cast<const BYTE *>(top) + data.Stride);
+        for (int x = 0; x < w; ++x)
+            origin[size_t(y) * r.right + x] = averageSamples(top + 2 * x, bottom + 2 * x);
+    }
+    oversampled.UnlockBits(&data);
+}
+
+inline void paintSmoothOverlay(const Card &card, DWORD *surface, RECT r) {
+    if (!card.pinned) {
+        paintSmoothRegion(card, surface, r, r);
+        return;
+    }
+    paintSmoothRegion(card, surface, r, button(Close, r));
+    paintSmoothRegion(card, surface, r, zoomBadge(r));
+    paintSmoothRegion(card, surface, r, button(Pin, r));
+}
+
+inline constexpr int cardRadius = 10;
+
+inline DWORD roundedCornerAlpha(int x, int y, int w, int h) {
+    int radius = std::min({cardRadius, w / 2, h / 2});
+    int dx = radius - std::min(x, w - 1 - x);
+    int dy = radius - std::min(y, h - 1 - y);
+    if (dx <= 0 || dy <= 0) return 255;
+    double distance = std::hypot(dx - 0.5, dy - 0.5);
+    return DWORD(std::lround(255 * std::clamp(radius + 0.5 - distance, 0.0, 1.0)));
+}
+
+inline void roundPreview(DWORD *surfacePixels, int w, int h) {
+    for (int y = 0; y < h; ++y) {
+        auto row = surfacePixels + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+            DWORD alpha = roundedCornerAlpha(x, y, w, h);
+            if (alpha == 255) {
+                row[x] |= 0xff000000;
+                continue;
+            }
+            DWORD rgb = row[x];
+            row[x] = (alpha << 24) | ((((rgb >> 16) & 255) * alpha + 127) / 255 << 16) |
+                     ((((rgb >> 8) & 255) * alpha + 127) / 255 << 8) |
+                     (((rgb & 255) * alpha + 127) / 255);
+        }
+    }
+}
+
+inline void render(Card &card, HDC dc, RECT r, POINT *position) {
+    SIZE size{r.right, r.bottom};
+    if (size.cx <= 0 || size.cy <= 0) return;
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+    void *surfacePixels = nullptr;
+    HDC buffer = CreateCompatibleDC(dc);
+    HBITMAP surface = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &surfacePixels, nullptr, 0);
+    auto old = buffer && surface ? SelectObject(buffer, surface) : nullptr;
+    if (old && surfacePixels) {
+        if (card.pinned || !card.hovered || !paintBlurredPreview(card, buffer, r))
+            paintPreview(card, buffer, r);
+        GdiFlush();
+        if (card.hovered) paintSmoothOverlay(card, static_cast<DWORD *>(surfacePixels), r);
+        roundPreview(static_cast<DWORD *>(surfacePixels), size.cx, size.cy);
+        POINT source{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        if (UpdateLayeredWindow(card.window, nullptr, position, &size, buffer, &source, 0, &blend, ULW_ALPHA))
+            card.renderedSize = size;
+        SelectObject(buffer, old);
+    }
+    if (surface) DeleteObject(surface);
+    if (buffer) DeleteDC(buffer);
+}
+
+inline LRESULT CALLBACK procedure(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
+    if (msg == WM_NCCREATE) {
+        auto card = static_cast<Card *>(reinterpret_cast<CREATESTRUCTW *>(value)->lpCreateParams);
+        SetWindowLongPtrW(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(card));
+    }
+    auto card = reinterpret_cast<Card *>(GetWindowLongPtrW(wnd, GWLP_USERDATA));
+    if (!card) return DefWindowProcW(wnd, msg, key, value);
+    RECT r{};
+    GetClientRect(wnd, &r);
+    switch (msg) {
+    case WM_TIMER:
+        if (key == pinDragTimer) {
+            if (card->pinned && card->dragArmed) {
+                POINT cursor{};
+                if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) && GetCursorPos(&cursor))
+                    movePin(*card, cursor);
+                else {
+                    finishPinDrag(*card);
+                    if (GetCapture() == wnd) ReleaseCapture();
+                }
+            }
+            return 0;
+        }
+        if (key == feedbackTimer) {
+            auto elapsed = GetTickCount64() - card->feedbackStart;
+            if (elapsed >= feedbackHoldMs) {
+                KillTimer(wnd, feedbackTimer);
+                card->feedbackButton = -1;
+            } else if (elapsed >= feedbackPulseMs) {
+                SetTimer(wnd, feedbackTimer, UINT(feedbackHoldMs - elapsed), nullptr);
+            }
+            if (card->hovered) InvalidateRect(wnd, nullptr, FALSE);
+            return 0;
+        }
+        if (key != motionTimer) break;
+        if (card->motion == Motion::Leaving && GetTickCount64() - card->motionStart >= leaveMs) {
+            close(*card);
+            return 0;
+        }
+        if (card->motion == Motion::Entering && GetTickCount64() - card->motionStart >= enterMs) {
+            KillTimer(wnd, motionTimer);
+            card->motion = Motion::None;
+        }
+        place(*card, false);
+        return 0;
+    case WM_SIZE:
+        return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_SETCURSOR:
+        if (card->pinned && LOWORD(value) == HTCLIENT) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor) && ScreenToClient(wnd, &cursor)) {
+                bool overButton = card->hovered && hitButton(*card, r, cursor) >= 0;
+                SetCursor(LoadCursorW(nullptr, overButton ? IDC_HAND : IDC_SIZEALL));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        if (card->motion == Motion::Leaving) return 0;
+        POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+        int target = card->hovered ? hitButton(*card, r, p) : -1;
+        if (target >= 0) {
+            if (enabledButton(target)) {
+                card->hotButton = card->pressedButton = target;
+                SetCapture(wnd);
+                InvalidateRect(wnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        card->dragOrigin = p;
+        card->dragArmed = true;
+        if (card->pinned) {
+            card->screenDragOrigin = p;
+            ClientToScreen(wnd, &card->screenDragOrigin);
+            SetTimer(wnd, pinDragTimer, USER_TIMER_MINIMUM, nullptr);
+        }
+        SetCapture(wnd);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (card->pinned && card->dragArmed) finishPinDrag(*card);
+        card->dragArmed = false;
+        if (card->pressedButton >= 0) {
+            card->pressedButton = -1;
+            InvalidateRect(wnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (card->motion == Motion::Leaving) return 0;
+        POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+        if (card->pinned && card->dragArmed) {
+            POINT cursor{};
+            if ((key & MK_LBUTTON) && GetCursorPos(&cursor)) movePin(*card, cursor);
+            return 0;
+        }
+        if (card->dragArmed && (key & MK_LBUTTON) &&
+            (std::abs(p.x - card->dragOrigin.x) >= GetSystemMetrics(SM_CXDRAG) ||
+             std::abs(p.y - card->dragOrigin.y) >= GetSystemMetrics(SM_CYDRAG))) {
+            auto entry = std::find_if(cards.begin(), cards.end(),
+                                      [card](const auto &item) { return item.get() == card; });
+            if (entry == cards.end()) return 0;
+            auto active = *entry;
+            card->dragArmed = card->hovered = false;
+            ReleaseCapture();
+            InvalidateRect(wnd, nullptr, FALSE);
+            if (FAILED(dragImage(*active)) && IsWindow(wnd))
+                MessageBoxW(wnd, L"无法拖出截图，请重试。", L"SCREEN", MB_OK);
+            return 0;
+        }
+        if (!card->hovered) {
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, wnd, 0};
+            if (TrackMouseEvent(&tracking)) {
+                card->hovered = true;
+                InvalidateRect(wnd, nullptr, FALSE);
+            }
+        }
+        int target = hitButton(*card, r, p);
+        if (card->hotButton != target) {
+            card->hotButton = target;
+            InvalidateRect(wnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        card->hovered = false;
+        card->hotButton = -1;
+        InvalidateRect(wnd, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (card->pinned) {
+            zoomPin(*card, {GET_X_LPARAM(value), GET_Y_LPARAM(value)}, GET_WHEEL_DELTA_WPARAM(key));
+        } else {
+            auto &offset = previewOffset[card->monitor];
+            if (GET_WHEEL_DELTA_WPARAM(key) > 0) ++offset;
+            else if (offset) --offset;
+            arrange(card->monitor);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        if (card->motion == Motion::Leaving) return 0;
+        if (card->dragArmed) {
+            if (card->pinned) finishPinDrag(*card);
+            card->dragArmed = false;
+            if (GetCapture() == wnd) ReleaseCapture();
+            return 0;
+        }
+        POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+        int pressed = card->pressedButton;
+        card->pressedButton = -1;
+        if (GetCapture() == wnd) ReleaseCapture();
+        if (pressed >= 0) InvalidateRect(wnd, nullptr, FALSE);
+        if (enabledButton(pressed) && pressed == hitButton(*card, r, p)) {
+            auto action = static_cast<Action>(pressed);
+            if (action == Close) requestClose(*card);
+            if (action == Pin) pin(*card);
+            if (action == Edit && editDocument) editDocument(*card);
+            if (action == Zoom) resetPinZoom(*card);
+            if (action == Copy) {
+                if (copy(*card)) showFeedback(*card, Copy);
+                else MessageBoxW(wnd, L"无法复制截图，请重试。", L"SCREEN", MB_OK);
+            }
+            if (action == Save) {
+                auto entry = std::find_if(cards.begin(), cards.end(),
+                                          [card](const auto &item) { return item.get() == card; });
+                if (entry == cards.end()) return 0;
+                auto savedCard = *entry;
+                wchar_t path[MAX_PATH] = L"SCREEN.png";
+                OPENFILENAMEW dialog{sizeof(dialog)};
+                dialog.hwndOwner = wnd;
+                dialog.lpstrFilter = L"PNG 图像\0*.png\0";
+                dialog.lpstrFile = path;
+                dialog.nMaxFile = MAX_PATH;
+                dialog.lpstrDefExt = L"png";
+                dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetSaveFileNameW(&dialog)) {
+                    if (!savePng(savedCard->image, path))
+                        MessageBoxW(wnd, L"无法保存截图，请重试。", L"SCREEN", MB_OK);
+                    else if (reinterpret_cast<Card *>(GetWindowLongPtrW(wnd, GWLP_USERDATA)) == savedCard.get())
+                        showFeedback(*savedCard, Save);
+                }
+            }
+        }
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(wnd, &ps);
+        render(*card, dc, r);
+        EndPaint(wnd, &ps);
+        return 0;
+    }
+    case WM_CLOSE: requestClose(*card); return 0;
+    }
+    return DefWindowProcW(wnd, msg, key, value);
+}
+
+inline bool registerWindow(HINSTANCE app) {
+    WNDCLASSW wc{};
+    wc.hInstance = app;
+    wc.lpszClassName = className;
+    wc.lpfnWndProc = procedure;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    return RegisterClassW(&wc) != 0;
+}
+
+inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor) {
+    auto card = std::make_shared<Card>();
+    card->image = image;
+    card->source = size;
+    card->monitor = monitor;
+    card->window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, className, L"SCREEN",
+                                  WS_POPUP, 0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), card.get());
+    if (!card->window) return false;
+    card->shadow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+                                   WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                   L"STATIC", nullptr, WS_POPUP, 0, 0, 0, 0, parent, nullptr,
+                                   GetModuleHandleW(nullptr), nullptr);
+    cards.push_back(std::move(card));
+    previewOffset[monitor] = 0;
+    if (parent) startMotion(*cards.back(), Motion::Entering);
+    arrange(monitor);
+    return true;
+}
+
+inline void shutdown() {
+    while (!cards.empty()) close(*cards.back());
+    previewOffset.clear();
+    for (const auto &path : droppedFiles) DeleteFileW(path.c_str());
+    droppedFiles.clear();
+    if (!dragDirectory.empty()) RemoveDirectoryW(dragDirectory.c_str());
+    dragDirectory.clear();
+}
+}
