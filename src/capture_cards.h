@@ -541,10 +541,13 @@ inline void paintPreview(const Card &card, HDC dc, RECT r) {
     }
 }
 
-inline void gaussianPass(const DWORD *source, DWORD *dest, int w, int h, bool horizontal) {
+inline void gaussianPass(const DWORD *source, DWORD *dest, int w, int h, bool horizontal, int sampleScale = 1) {
     constexpr int weights[] = {4, 6, 9, 12, 15, 19, 22, 25, 28, 30, 31,
                                30, 28, 25, 22, 19, 15, 12, 9, 6, 4};
-    constexpr int radius = int(ARRAYSIZE(weights) / 2), divisor = 371;
+    constexpr int kernelRadius = int(ARRAYSIZE(weights) / 2);
+    const int radius = kernelRadius / sampleScale;
+    int divisor = 0;
+    for (int k = -radius; k <= radius; ++k) divisor += weights[kernelRadius + k * sampleScale];
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             unsigned red = 0, green = 0, blue = 0;
@@ -552,7 +555,7 @@ inline void gaussianPass(const DWORD *source, DWORD *dest, int w, int h, bool ho
                 int sx = horizontal ? std::clamp(x + k, 0, w - 1) : x;
                 int sy = horizontal ? y : std::clamp(y + k, 0, h - 1);
                 DWORD color = source[size_t(sy) * w + sx];
-                unsigned weight = weights[k + radius];
+                unsigned weight = weights[kernelRadius + k * sampleScale];
                 blue += weight * (color & 255);
                 green += weight * ((color >> 8) & 255);
                 red += weight * ((color >> 16) & 255);

@@ -21,6 +21,7 @@
 #include "translation.h"
 #include "theme.h"
 #include "translation_panel.h"
+#include "scroll_capture.h"
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -42,9 +43,11 @@ enum Command {
     Translate,
     Extract,
     ExtractRegion,
-    Workbench
+    Workbench,
+    ScrollRegion
 };
-enum class Stage { Idle, Selecting, Recognizing, Editing, Redacting, Reading };
+enum class Stage { Idle, Selecting, Recognizing, Editing, Redacting, Reading, ScrollSelecting, ScrollReady, Scrolling };
+enum class CaptureKind { Region, Full, Text, Workbench, Scroll };
 constexpr UINT trayEvent = WM_APP + 1;
 HWND owner, overlay, reader;
 HWND home;
@@ -100,10 +103,31 @@ int width, height;
 Stage stage = Stage::Idle;
 POINT anchor;
 
+bool selectingRegion() {
+    return stage == Stage::Selecting || stage == Stage::ScrollSelecting;
+}
+
+bool scrollSessionActive() {
+    return stage == Stage::ScrollSelecting || stage == Stage::ScrollReady || stage == Stage::Scrolling;
+}
+
 bool dragging;
 bool regionDrag;
 bool extractingSelection;
 bool captureForWorkbench;
+HWND scrollControls;
+HWND scrollMask;
+bool scrollMaskPrepared;
+HWND scrollPreview;
+RECT scrollControlBounds{};
+int scrollButtonHover = -1, scrollButtonPressed = -1;
+scroll_capture::Session scrolling;
+constexpr UINT_PTR scrollTimer = 76;
+constexpr UINT scrollSampleInterval = 75;
+constexpr BYTE scrollMaskOpacity = 128;
+std::vector<DWORD> scrollBackdrop;
+SIZE scrollBackdropSize{};
+bool scrollPromptVisible;
 std::vector<RECT> windowTargets;
 constexpr int mosaicTile = 14;
 using MaskStroke = std::vector<RECT>;
@@ -155,11 +179,12 @@ bool stepMaskHistory(UINT action) {
 
 constexpr WORD defaults[] = {MAKEWORD('A', MOD_CONTROL | MOD_ALT),
                              MAKEWORD('F', MOD_CONTROL | MOD_ALT),
-                             MAKEWORD('E', MOD_CONTROL | MOD_ALT)};
+                             MAKEWORD('E', MOD_CONTROL | MOD_ALT),
+                             MAKEWORD('S', MOD_CONTROL | MOD_ALT)};
 constexpr int shortcutCount = ARRAYSIZE(defaults);
-constexpr Command shortcutCommands[] = {Region, Full, ExtractRegion};
-constexpr int shortcutControls[] = {110, 112, 116};
-constexpr const wchar_t *shortcutNames[] = {L"局部截图", L"全屏截图", L"提取文案"};
+constexpr Command shortcutCommands[] = {Region, Full, ExtractRegion, ScrollRegion};
+constexpr int shortcutControls[] = {110, 112, 116, 118};
+constexpr const wchar_t *shortcutNames[] = {L"局部截图", L"全屏截图", L"提取文案", L"滚动截图"};
 constexpr BYTE modifiers[] = {MOD_CONTROL,
                               MOD_ALT,
                               MOD_SHIFT,
@@ -170,7 +195,7 @@ constexpr BYTE modifiers[] = {MOD_CONTROL,
 constexpr const wchar_t *modifierNames[] = {
     L"Ctrl", L"Alt", L"Shift", L"Ctrl+Alt", L"Ctrl+Shift", L"Alt+Shift", L"Ctrl+Alt+Shift"};
 constexpr wchar_t settingsPath[] = L"Software\\SCREEN";
-WORD shortcuts[] = {defaults[0], defaults[1], defaults[2]};
+WORD shortcuts[] = {defaults[0], defaults[1], defaults[2], defaults[3]};
 int hotkeyIds[shortcutCount]{};
 bool settingsPage;
 bool hideHomeOnCapture;
@@ -201,12 +226,22 @@ bool uniqueShortcuts(const WORD (&values)[shortcutCount]) {
 }
 
 void readShortcuts(const wchar_t *path, WORD (&values)[shortcutCount]) {
+    auto chooseScrollShortcut = [](WORD (&keys)[shortcutCount]) {
+        for (BYTE key : {'S', 'G', 'L', 'R'}) {
+            const WORD candidate = MAKEWORD(key, MOD_CONTROL | MOD_ALT);
+            if (std::find(keys, keys + 3, candidate) == keys + 3) {
+                keys[3] = candidate;
+                return;
+            }
+        }
+    };
     ULONGLONG packed = 0;
     DWORD size = sizeof(packed);
     if (RegGetValueW(HKEY_CURRENT_USER, path, L"ShortcutsV2", RRF_RT_REG_QWORD, nullptr,
                      &packed, &size) == ERROR_SUCCESS) {
         WORD stored[shortcutCount]{};
         for (int i = 0; i < shortcutCount; ++i) stored[i] = WORD(packed >> (16 * i));
+        if (!stored[3]) chooseScrollShortcut(stored);
         if (uniqueShortcuts(stored) &&
             std::all_of(std::begin(stored), std::end(stored), [](WORD k) { return !shortcutLabel(k).empty(); })) {
             std::copy(std::begin(stored), std::end(stored), values);
@@ -228,6 +263,7 @@ void readShortcuts(const wchar_t *path, WORD (&values)[shortcutCount]) {
                 break;
             }
         }
+        chooseScrollShortcut(values);
     }
 }
 
@@ -349,9 +385,30 @@ void tintSelection(HDC dc, RECT dirty, RECT selected) {
     graphics.FillRectangle(&tint, int(inside.left), int(inside.top),
                           int(inside.right - inside.left), int(inside.bottom - inside.top));
 }
+void tintOutsideScrollSelection(HDC dc, RECT dirty, RECT selected) {
+    Gdiplus::Graphics graphics(dc);
+    if (!IsRectEmpty(&selected)) {
+        const Gdiplus::Rect opening(selected.left, selected.top,
+                                    selected.right - selected.left, selected.bottom - selected.top);
+        graphics.SetClip(opening, Gdiplus::CombineModeExclude);
+    }
+    Gdiplus::SolidBrush shade(Gdiplus::Color(scrollMaskOpacity, 0, 0, 0));
+    graphics.FillRectangle(&shade, int(dirty.left), int(dirty.top),
+                           int(dirty.right - dirty.left), int(dirty.bottom - dirty.top));
+}
 void closeFrame() {
     const bool returnToWorkbench = captureForWorkbench;
     captureForWorkbench = false;
+    KillTimer(owner, scrollTimer);
+    if (scrollControls) ShowWindow(scrollControls, SW_HIDE);
+    if (scrollMask) ShowWindow(scrollMask, SW_HIDE);
+    scrollMaskPrepared = false;
+    if (scrollPreview) ShowWindow(scrollPreview, SW_HIDE);
+    std::vector<DWORD>().swap(scrollBackdrop);
+    scrollBackdropSize = {};
+    scrollButtonHover = scrollButtonPressed = -1;
+    scrollControlBounds = {};
+    scrolling.reset();
     cancelTranslation();
     if (pendingClipboardImage) GlobalFree(pendingClipboardImage);
     pendingClipboardImage = nullptr;
@@ -374,7 +431,7 @@ void closeFrame() {
     regionDrag = false;
     extractingSelection = false;
     windowTargets.clear();
-    if (GetCapture() == overlay)
+    if (GetCapture() == overlay || (scrollControls && GetCapture() == scrollControls))
         ReleaseCapture();
     ShowWindow(overlay, SW_HIDE);
     ShowWindow(reader, SW_HIDE);
@@ -458,7 +515,13 @@ RECT windowAt(POINT point) {
     return {};
 }
 
-void begin(bool full, const RECT *area = nullptr, bool extract = false, bool workbench = false) {
+void prepareScrollBackdrop();
+
+void begin(CaptureKind kind, const RECT *area = nullptr) {
+    if (scrollSessionActive()) return;
+    const bool full = kind == CaptureKind::Full;
+    const bool extract = kind == CaptureKind::Text;
+    const bool workbench = kind == CaptureKind::Workbench;
     if (hideHomeOnCapture) ShowWindow(home, SW_HIDE);
     closeFrame();
     captureForWorkbench = workbench;
@@ -503,6 +566,7 @@ void begin(bool full, const RECT *area = nullptr, bool extract = false, bool wor
         return;
     }
     GdiFlush();
+    if (kind == CaptureKind::Scroll) prepareScrollBackdrop();
     selection = full ? RECT{0, 0, width, height} : RECT{};
     if (full) {
         showCaptureCard();
@@ -522,7 +586,7 @@ void begin(bool full, const RECT *area = nullptr, bool extract = false, bool wor
         POINT cursor{};
         if (GetCursorPos(&cursor)) selection = windowAt({cursor.x - x, cursor.y - y});
     }
-    stage = area ? Stage::Editing : Stage::Selecting;
+    stage = area ? Stage::Editing : kind == CaptureKind::Scroll ? Stage::ScrollSelecting : Stage::Selecting;
     extractingSelection = extract;
     SetWindowPos(overlay, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
     SetForegroundWindow(overlay);
@@ -616,7 +680,7 @@ std::weak_ptr<capture_cards::Card> workbenchSource;
 void showWorkbench() { image_editor::show(); }
 void hideWorkbench() { ShowWindow(image_editor::state.window, SW_HIDE); }
 void workbenchNewImage() { workbenchSource.reset(); }
-void workbenchScreenshot() { begin(false, nullptr, false, true); }
+void workbenchScreenshot() { begin(CaptureKind::Workbench); }
 
 void editCaptureCard(capture_cards::Card &card) {
     auto &cards = capture_cards::cards;
@@ -641,13 +705,7 @@ bool finishWorkbench(HGLOBAL dib) {
     return capture_cards::show(owner, dib, size, monitor);
 }
 
-void showCaptureCard() {
-    HGLOBAL dib = flatten();
-    if (!dib) {
-        fail(L"无法读取选区，请重新截图。");
-        closeFrame();
-        return;
-    }
+void presentCapture(HGLOBAL dib, SIZE size, HMONITOR monitor) {
     if (captureForWorkbench) {
         captureForWorkbench = false;
         closeFrame();
@@ -659,16 +717,444 @@ void showCaptureCard() {
         GlobalFree(dib);
         return;
     }
+    closeFrame();
+    if (!capture_cards::show(owner, dib, size, monitor))
+        fail(L"无法打开截图预览。");
+}
+
+void showCaptureCard() {
+    HGLOBAL dib = flatten();
+    if (!dib) {
+        fail(L"无法读取选区，请重新截图。");
+        closeFrame();
+        return;
+    }
     SIZE size{selection.right - selection.left, selection.bottom - selection.top};
     POINT end{};
     if (!GetCursorPos(&end)) {
         end = {selection.left + GetSystemMetrics(SM_XVIRTUALSCREEN),
                selection.top + GetSystemMetrics(SM_YVIRTUALSCREEN)};
     }
-    auto monitor = MonitorFromPoint(end, MONITOR_DEFAULTTONEAREST);
-    closeFrame();
-    if (!capture_cards::show(owner, dib, size, monitor))
-        fail(L"无法打开截图预览。");
+    presentCapture(dib, size, MonitorFromPoint(end, MONITOR_DEFAULTTONEAREST));
+}
+
+void finishScrolling() {
+    if (stage != Stage::Scrolling || scrollPromptVisible) return;
+    const auto result = scrolling.sample(true);
+    if (scrolling.total == scrolling.h) {
+        const wchar_t *status = result == scroll_capture::Result::Gap ?
+            L"画面没有重叠，请滚回起点，再缓慢向下滚动。" :
+            L"还未获取到后续画面，请在选区内向下滚动。";
+        scrollPromptVisible = true;
+        MessageBoxW(scrollControls ? scrollControls : owner, status, L"SCREEN", MB_ICONINFORMATION);
+        scrollPromptVisible = false;
+        return;
+    }
+    const auto monitor = MonitorFromRect(&scrolling.area, MONITOR_DEFAULTTONEAREST);
+    const SIZE size{scrolling.w, scrolling.total};
+    HGLOBAL dib = scrolling.exportDib();
+    if (!dib) {
+        closeFrame();
+        fail(L"无法生成滚动截图。");
+        return;
+    }
+    presentCapture(dib, size, monitor);
+    if (result == scroll_capture::Result::Limit)
+        fail(L"已达到长图大小上限，已生成能够拼接的部分。");
+}
+
+constexpr int scrollBarWidth = 124;
+constexpr int scrollBarHeight = image_editor::toolSize + 8;
+constexpr int scrollPanelGap = 6;
+
+void startScrolling();
+
+std::array<RECT, 2> scrollButtons(bool ready) {
+    if (ready) return {RECT{4, 4, scrollBarWidth - 4, scrollBarHeight - 4}, RECT{}};
+    return {RECT{4, 4, 60, scrollBarHeight - 4}, RECT{64, 4, scrollBarWidth - 4, scrollBarHeight - 4}};
+}
+
+int scrollHitButton(POINT point) {
+    const auto buttons = scrollButtons(stage == Stage::ScrollReady);
+    for (int i = 0; i < int(buttons.size()); ++i)
+        if (PtInRect(&buttons[i], point)) return i;
+    return -1;
+}
+
+void paintScrollButtons(Gdiplus::Graphics &graphics, bool ready) {
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+    const auto buttons = scrollButtons(ready);
+    const wchar_t *labels[] = {ready ? L"开始滚动截屏" : L"取消", L"完成"};
+    for (int i = 0; i < (ready ? 1 : 2); ++i) {
+        const auto &r = buttons[i];
+        const bool primary = ready || i == 1;
+        const BYTE tone = primary ? (scrollButtonPressed == i ? 207 : scrollButtonHover == i ? 250 : 240)
+                                  : (scrollButtonPressed == i ? 76 : scrollButtonHover == i ? 60 : 42);
+        Gdiplus::SolidBrush background(Gdiplus::Color(tone, tone, tone));
+        image_editor::roundedToolbarRect(graphics, background, float(r.left), float(r.top),
+                                         float(r.right - r.left), float(r.bottom - r.top));
+        image_editor::buttonLabel(graphics, labels[i], r,
+                                  primary ? Gdiplus::Color(22, 22, 22) : Gdiplus::Color(235, 235, 235));
+    }
+}
+
+bool updateScrollButtons(HWND wnd) {
+    SIZE size{scrollBarWidth, scrollBarHeight};
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+    void *buttonPixels = nullptr;
+    HBITMAP buttonBitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &buttonPixels, nullptr, 0);
+    HDC buffer = CreateCompatibleDC(nullptr);
+    auto previous = buffer && buttonBitmap ? SelectObject(buffer, buttonBitmap) : nullptr;
+    bool updated = false;
+    if (previous && buttonPixels) {
+        {
+            Gdiplus::Bitmap surface(size.cx, size.cy, size.cx * 4, PixelFormat32bppPARGB,
+                                    static_cast<BYTE *>(buttonPixels));
+            Gdiplus::Graphics graphics(&surface);
+            paintScrollButtons(graphics, stage == Stage::ScrollReady);
+        }
+        POINT source{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        updated = UpdateLayeredWindow(wnd, nullptr, nullptr, &size, buffer, &source, 0, &blend, ULW_ALPHA) != FALSE;
+        SelectObject(buffer, previous);
+    }
+    if (buttonBitmap) DeleteObject(buttonBitmap);
+    if (buffer) DeleteDC(buffer);
+    return updated;
+}
+
+LRESULT CALLBACK scrollControlsProc(HWND wnd, UINT message, WPARAM key, LPARAM value) {
+    POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+    switch (message) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        BeginPaint(wnd, &paint);
+        EndPaint(wnd, &paint);
+        updateScrollButtons(wnd);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        const int hit = scrollHitButton(p);
+        if (hit != scrollButtonHover) {
+            scrollButtonHover = hit;
+            InvalidateRect(wnd, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
+        TrackMouseEvent(&event);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        scrollButtonHover = -1;
+        InvalidateRect(wnd, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN:
+        scrollButtonPressed = scrollHitButton(p);
+        if (scrollButtonPressed >= 0) SetCapture(wnd);
+        InvalidateRect(wnd, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONUP: {
+        const int pressed = scrollButtonPressed;
+        scrollButtonPressed = -1;
+        if (GetCapture() == wnd) ReleaseCapture();
+        InvalidateRect(wnd, nullptr, FALSE);
+        if (pressed < 0 || pressed != scrollHitButton(p)) return 0;
+        if (stage == Stage::ScrollReady) startScrolling();
+        else if (stage == Stage::Scrolling) {
+            if (pressed == 0) closeFrame();
+            else finishScrolling();
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        scrollButtonPressed = -1;
+        InvalidateRect(wnd, nullptr, FALSE);
+        return 0;
+    case WM_CLOSE: closeFrame(); return 0;
+    }
+    return DefWindowProcW(wnd, message, key, value);
+}
+
+RECT findScrollBar(RECT area, RECT work) {
+    if (work.right - work.left < scrollBarWidth || work.bottom - work.top < scrollBarHeight) return {};
+    const int centered = (area.left + area.right - scrollBarWidth) / 2;
+    const POINT candidates[] = {{centered, area.bottom + scrollPanelGap},
+                                {centered, area.top - scrollBarHeight - scrollPanelGap},
+                                {area.right + scrollPanelGap, area.bottom - scrollBarHeight},
+                                {area.left - scrollBarWidth - scrollPanelGap, area.bottom - scrollBarHeight}};
+    for (POINT p : candidates) {
+        p.x = std::clamp(p.x, work.left, work.right - scrollBarWidth);
+        p.y = std::clamp(p.y, work.top, work.bottom - scrollBarHeight);
+        RECT candidate{p.x, p.y, p.x + scrollBarWidth, p.y + scrollBarHeight}, overlap{};
+        if (!IntersectRect(&overlap, &area, &candidate)) return candidate;
+    }
+    return {};
+}
+
+HWND createScrollPopup(const wchar_t *name, WNDPROC procedure, DWORD additionalStyles = 0) {
+    const HINSTANCE app = GetModuleHandleW(nullptr);
+    WNDCLASSW type{};
+    type.hInstance = app;
+    type.lpszClassName = name;
+    type.lpfnWndProc = procedure;
+    type.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
+    return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | additionalStyles, name, nullptr, WS_POPUP,
+                           0, 0, 0, 0, owner, nullptr, app, nullptr);
+}
+
+bool showScrollControls() {
+    if (!scrollControls) {
+        scrollControls = createScrollPopup(L"ScreenScrollControls", scrollControlsProc, WS_EX_LAYERED);
+        if (!scrollControls) return false;
+    }
+    const RECT r = scrollControlBounds;
+    scrollButtonHover = scrollButtonPressed = -1;
+    const bool shown = SetWindowPos(scrollControls, HWND_TOPMOST, r.left, r.top, scrollBarWidth,
+                                    scrollBarHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE;
+    return shown && updateScrollButtons(scrollControls);
+}
+
+RECT findScrollPreview(RECT area, RECT work, RECT controls) {
+    constexpr int minWidth = 76, maxWidth = 200, gap = 10;
+    const int h = std::min({int(work.bottom - work.top), int(area.bottom - area.top), 480});
+    if (h < 32) return {};
+    const LONG y = std::clamp(area.top, work.top, work.bottom - h);
+    const int leftWidth = std::min(maxWidth, int(area.left - gap - work.left));
+    const int rightWidth = std::min(maxWidth, int(work.right - area.right - gap));
+    const RECT candidates[] = {{area.left - gap - leftWidth, y, area.left - gap, y + h},
+                                {area.right + gap, y, area.right + gap + rightWidth, y + h}};
+    for (const auto &candidate : candidates) {
+        RECT overlap{};
+        if (candidate.right - candidate.left >= minWidth && !IntersectRect(&overlap, &candidate, &controls))
+            return candidate;
+    }
+    return {};
+}
+
+LRESULT CALLBACK scrollPreviewProc(HWND wnd, UINT message, WPARAM key, LPARAM value) {
+    if (message == WM_NCHITTEST) return HTTRANSPARENT;
+    if (message == WM_ERASEBKGND) return 1;
+    if (message != WM_PAINT) return DefWindowProcW(wnd, message, key, value);
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(wnd, &paint);
+    RECT bounds{};
+    GetClientRect(wnd, &bounds);
+    {
+        Gdiplus::Graphics graphics(dc);
+        graphics.Clear(Gdiplus::Color(37, 37, 37));
+        if (!scrolling.image.empty()) {
+            constexpr int padding = 5;
+            const int w = bounds.right - 2 * padding, h = bounds.bottom - 2 * padding;
+            const double scale = std::min({double(w) / scrolling.w, double(h) / scrolling.total, 1.0});
+            const int previewW = std::max(1, int(std::lround(scrolling.w * scale)));
+            const int previewH = std::max(1, int(std::lround(scrolling.total * scale)));
+            Gdiplus::Bitmap image(scrolling.w, scrolling.total, scrolling.w * int(sizeof(DWORD)),
+                                  PixelFormat32bppRGB, reinterpret_cast<BYTE *>(scrolling.image.data()));
+            capture_cards::drawScaledImage(graphics, image,
+                                          {(bounds.right - previewW) / 2, padding, previewW, previewH});
+        }
+    }
+    EndPaint(wnd, &paint);
+    return 0;
+}
+
+void showScrollPreview(RECT area) {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    const RECT r = findScrollPreview(area, monitor.rcWork, scrollControlBounds);
+    if (IsRectEmpty(&r)) return;
+    if (!scrollPreview) {
+        scrollPreview = createScrollPopup(L"ScreenScrollPreview", scrollPreviewProc, WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        if (!scrollPreview) return;
+        SetLayeredWindowAttributes(scrollPreview, 0, 255, LWA_ALPHA);
+    }
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    auto shape = CreateRoundRectRgn(0, 0, w + 1, h + 1, 12, 12);
+    if (shape && !SetWindowRgn(scrollPreview, shape, FALSE)) DeleteObject(shape);
+    SetWindowPos(scrollPreview, HWND_TOPMOST, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(scrollPreview, nullptr, FALSE);
+}
+
+void prepareScrollBackdrop() {
+    // Blur at half resolution, resampling the card kernel to retain its on-screen radius.
+    const int w = (width + 1) / 2, h = (height + 1) / 2;
+    try {
+        std::vector<DWORD> sampled(size_t(w) * h), horizontal(sampled.size());
+        const auto desktopPixels = reinterpret_cast<const DWORD *>(pixels);
+        for (int y = 0; y < h; ++y) {
+            const auto top = desktopPixels + size_t(y * 2) * width;
+            const auto bottom = desktopPixels + size_t(std::min(y * 2 + 1, height - 1)) * width;
+            for (int x = 0; x < w; ++x) {
+                const int left = x * 2, right = std::min(left + 1, width - 1);
+                const DWORD pairTop[] = {top[left], top[right]};
+                const DWORD pairBottom[] = {bottom[left], bottom[right]};
+                sampled[size_t(y) * w + x] = capture_cards::averageSamples(pairTop, pairBottom);
+            }
+        }
+        capture_cards::gaussianPass(sampled.data(), horizontal.data(), w, h, true, 2);
+        capture_cards::gaussianPass(horizontal.data(), sampled.data(), w, h, false, 2);
+        auto dim = [](unsigned channel) { return (channel * (255 - scrollMaskOpacity) + 127) / 255; };
+        for (auto &pixel : sampled) {
+            pixel = (dim((pixel >> 16) & 255) << 16) | (dim((pixel >> 8) & 255) << 8) | dim(pixel & 255);
+        }
+        scrollBackdrop = std::move(sampled);
+        scrollBackdropSize = {w, h};
+    } catch (...) {
+        scrollBackdropSize = {};
+    }
+}
+
+void paintScrollBackdrop(HDC dc, RECT dirty, const RECT *opening = nullptr) {
+    if (scrollBackdrop.empty()) {
+        if (opening) tintOutsideScrollSelection(dc, dirty, *opening);
+        else FillRect(dc, &dirty, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        return;
+    }
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetClip(Gdiplus::Rect(dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top));
+    if (opening && !IsRectEmpty(opening)) {
+        graphics.SetClip(Gdiplus::Rect(opening->left, opening->top, opening->right - opening->left,
+                                       opening->bottom - opening->top), Gdiplus::CombineModeExclude);
+    }
+    const int sourceW = scrollBackdropSize.cx, sourceH = scrollBackdropSize.cy;
+    Gdiplus::Bitmap backdrop(sourceW, sourceH, sourceW * 4, PixelFormat32bppRGB,
+                             reinterpret_cast<BYTE *>(scrollBackdrop.data()));
+    graphics.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    Gdiplus::ImageAttributes edges;
+    edges.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    graphics.DrawImage(&backdrop, Gdiplus::Rect(0, 0, width, height), 0, 0, sourceW, sourceH,
+                       Gdiplus::UnitPixel, &edges);
+}
+
+HRGN scrollMaskRegion(RECT desktop, RECT area) {
+    OffsetRect(&area, -desktop.left, -desktop.top);
+    const auto outside = CreateRectRgn(0, 0, desktop.right - desktop.left, desktop.bottom - desktop.top);
+    const auto inside = CreateRectRgnIndirect(&area);
+    const bool valid = outside && inside && CombineRgn(outside, outside, inside, RGN_DIFF) != ERROR;
+    if (inside) DeleteObject(inside);
+    if (valid) return outside;
+    if (outside) DeleteObject(outside);
+    return nullptr;
+}
+
+LRESULT CALLBACK scrollMaskProc(HWND wnd, UINT message, WPARAM key, LPARAM value) {
+    if (message == WM_NCHITTEST) return HTTRANSPARENT;
+    if (message == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(wnd, message, key, value);
+}
+
+bool uploadScrollMask(HWND wnd, RECT desktop) {
+    POINT destination{desktop.left, desktop.top}, source{};
+    SIZE size{desktop.right - desktop.left, desktop.bottom - desktop.top};
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+    HDC buffer = CreateCompatibleDC(nullptr);
+    void *surfaceBits = nullptr;
+    HBITMAP surface = buffer ? CreateDIBSection(buffer, &info, DIB_RGB_COLORS, &surfaceBits, nullptr, 0) : nullptr;
+    auto previous = surface ? SelectObject(buffer, surface) : nullptr;
+    bool uploaded = false;
+    if (previous) {
+        paintScrollBackdrop(buffer, {0, 0, size.cx, size.cy});
+        GdiFlush();
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, scrollBackdrop.empty() ? scrollMaskOpacity : BYTE(255), 0};
+        uploaded = UpdateLayeredWindow(wnd, nullptr, &destination, &size, buffer, &source, 0, &blend, ULW_ALPHA) != FALSE;
+        SelectObject(buffer, previous);
+    }
+    if (surface) DeleteObject(surface);
+    if (buffer) DeleteDC(buffer);
+    return uploaded;
+}
+
+void prepareScrollMask(RECT area) {
+    scrollMaskPrepared = false;
+    if (!scrollMask) {
+        scrollMask = createScrollPopup(L"ScreenScrollMask", scrollMaskProc, WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        if (!scrollMask) return;
+        const BOOL disableTransitions = TRUE;
+        DwmSetWindowAttribute(scrollMask, DWMWA_TRANSITIONS_FORCEDISABLED, &disableTransitions, sizeof(disableTransitions));
+    }
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const RECT desktop{x, y, x + width, y + height};
+    auto region = scrollMaskRegion(desktop, area);
+    if (!region) return;
+    if (!SetWindowRgn(scrollMask, region, FALSE)) {
+        DeleteObject(region);
+        return;
+    }
+    scrollMaskPrepared = uploadScrollMask(scrollMask, desktop);
+}
+
+void startScrolling() {
+    if (stage != Stage::ScrollReady) return;
+    RECT area = selection;
+    OffsetRect(&area, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+    if (scrollMaskPrepared)
+        SetWindowPos(scrollMask, scrollControls, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    ShowWindow(overlay, SW_HIDE);
+    releaseFrame();
+    if (!scrolling.start(area)) {
+        closeFrame();
+        fail(L"无法开始滚动截图，请选择至少 24 × 32 像素的区域。");
+        return;
+    }
+    const POINT center{(area.left + area.right) / 2, (area.top + area.bottom) / 2};
+    if (HWND target = GetAncestor(WindowFromPoint(center), GA_ROOT)) SetForegroundWindow(target);
+    DwmFlush();
+    if (scrolling.sample(true) != scroll_capture::Result::Same ||
+        !SetTimer(owner, scrollTimer, scrollSampleInterval, nullptr)) {
+        closeFrame();
+        fail(L"无法读取滚动截图的起始画面。");
+        return;
+    }
+    stage = Stage::Scrolling;
+    showScrollControls();
+    showScrollPreview(area);
+}
+
+void prepareScrolling() {
+    if (stage != Stage::ScrollSelecting) return;
+    RECT area = selection;
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    OffsetRect(&area, x, y);
+    if (area.right - area.left < 24 || area.bottom - area.top < 32) {
+        closeFrame();
+        fail(L"请选择至少 24 × 32 像素的区域。");
+        return;
+    }
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        closeFrame();
+        return;
+    }
+    scrollControlBounds = findScrollBar(area, monitor.rcWork);
+    if (IsRectEmpty(&scrollControlBounds)) scrollControlBounds = findScrollBar(area, monitor.rcMonitor);
+    if (IsRectEmpty(&scrollControlBounds)) {
+        const LONG bottom = monitor.rcMonitor.bottom - scrollBarHeight - scrollPanelGap;
+        if (bottom - area.top >= 32) {
+            RECT adjusted = area;
+            adjusted.bottom = std::min(area.bottom, bottom);
+            scrollControlBounds = findScrollBar(adjusted, monitor.rcMonitor);
+            if (!IsRectEmpty(&scrollControlBounds)) {
+                selection = adjusted;
+                OffsetRect(&selection, -x, -y);
+            }
+        }
+    }
+    stage = Stage::ScrollReady;
+    if (IsRectEmpty(&scrollControlBounds) || !showScrollControls()) {
+        closeFrame();
+        fail(L"无法显示滚动截图按钮，请重新选择区域。");
+        return;
+    }
+    prepareScrollMask(area);
+    InvalidateRect(overlay, nullptr, FALSE);
 }
 void exportFrame(bool file) {
     wchar_t path[MAX_PATH] = L"SCREEN.png";
@@ -803,15 +1289,19 @@ void run(UINT id) {
     switch (id) {
     case Region:
     case Full:
-        begin(id == Full);
+        begin(id == Full ? CaptureKind::Full : CaptureKind::Region);
         break;
     case ExtractRegion:
-        begin(false, nullptr, true);
+        begin(CaptureKind::Text);
+        break;
+    case ScrollRegion:
+        begin(CaptureKind::Scroll);
         break;
     case Workbench:
         showWorkbench();
         break;
     case Live: {
+        if (scrollSessionActive()) break;
         RECT r = selection;
         OffsetRect(&r, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         closeFrame();
@@ -828,7 +1318,7 @@ void run(UINT id) {
         r.top += 24;
         r.right -= 4;
         r.bottom -= 4;
-        begin(false, &r);
+        begin(CaptureKind::Region, &r);
         break;
     }
     case Copy:
@@ -1001,7 +1491,7 @@ void trayMenu() {
     UINT id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, target, nullptr);
     DestroyMenu(m);
     if(id==showHome)openPage(false);
-    else if (id == Region || id == Full || id == ExtractRegion)
+    else if (id == Region || id == Full || id == ExtractRegion || id == ScrollRegion)
         PostMessageW(owner, WM_COMMAND, id, 0);
     else
         run(id);
@@ -1125,7 +1615,7 @@ void decoration(HDC dc, RECT r) {
         FrameRect(dc, &border, brush);
         InflateRect(&border, -1, -1);
     }
-    if (stage == Stage::Selecting || stage == Stage::Recognizing) return;
+    if (selectingRegion() || stage == Stage::Recognizing || stage == Stage::ScrollReady) return;
     for (int i = 0; i < 9; ++i)
         if (i != 4) {
             auto h = handlePoint(r, i);
@@ -1145,7 +1635,7 @@ void decoration(HDC dc, RECT r) {
     FillRect(dc, &label, brush);
     SetTextColor(dc, RGB(255, 255, 255));
     DrawTextW(dc, title.c_str(), -1, &label, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    if (stage == Stage::Selecting || dragging)
+    if (selectingRegion() || dragging)
         return;
     RECT bar = toolbar(r);
     SelectObject(dc, brush);
@@ -1223,7 +1713,7 @@ void decoration(HDC dc, RECT r) {
     }
 }
 void invalidateDecorations(HWND wnd, RECT r) {
-    if (stage == Stage::Selecting) return;
+    if (selectingRegion()) return;
     RECT bar = toolbar(r), label = dimensions(r);
     InvalidateRect(wnd, &bar, FALSE);
     InvalidateRect(wnd, &label, FALSE);
@@ -1341,21 +1831,25 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case translation_panel::changeDirection:
         ++revision;run(panelAction());return 0;
     case WM_SETCURSOR: {
+        if (stage == Stage::ScrollReady) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
         if (stage == Stage::Recognizing) {
             SetCursor(LoadCursorW(nullptr, IDC_APPSTARTING));
             return TRUE;
         }
-        if (stage == Stage::Selecting && extractingSelection && extractCursor) {
+        if (selectingRegion() && extractingSelection && extractCursor) {
             SetCursor(extractCursor);
             return TRUE;
         }
         POINT mouse;
         GetCursorPos(&mouse);
         ScreenToClient(wnd, &mouse);
-        int handle = stage == Stage::Selecting ? 0 : hitHandle(mouse);
+        int handle = selectingRegion() ? 0 : hitHandle(mouse);
         LPCWSTR cursor = IDC_CROSS;
         RECT bar = toolbar(selection);
-        if (stage != Stage::Selecting && !dragging && PtInRect(&bar, mouse))
+        if (!selectingRegion() && !dragging && PtInRect(&bar, mouse))
             cursor = actionEnabled(actionAt((mouse.x - bar.left) / cellWidth)) ? IDC_HAND : IDC_ARROW;
         else if (handle) {
             LPCWSTR cursors[] = {IDC_SIZENWSE, IDC_SIZENS,   IDC_SIZENESW, IDC_SIZEWE,  IDC_SIZEALL,
@@ -1377,7 +1871,9 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
         if (snapshot) {
             BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
                    snapshot, r.left, r.top, SRCCOPY);
-            if (stage == Stage::Selecting || stage == Stage::Recognizing)
+            if (stage == Stage::ScrollSelecting || stage == Stage::ScrollReady)
+                paintScrollBackdrop(dc, r, &selection);
+            else if (stage == Stage::Selecting || stage == Stage::Recognizing)
                 tintSelection(dc, r, selection);
         }
         auto paintMask = [&](RECT mask) {
@@ -1391,7 +1887,7 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
             for (const RECT &cell : path) paintMask(cell);
         if (dragging && stage == Stage::Redacting && !gesture)
             for (const RECT &cell : stroke) paintMask(cell);
-        if (!IsRectEmpty(&selection))
+        if (!IsRectEmpty(&selection) && !scrollSessionActive())
             decoration(dc, selection);
         RECT dirtyLoading{};
         if (stage == Stage::Recognizing && IntersectRect(&dirtyLoading, &r, &loadingBounds))
@@ -1405,12 +1901,12 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case WM_ERASEBKGND:
         return 1;
     case WM_LBUTTONDOWN: {
-        if (stage == Stage::Recognizing) return 0;
-        if (stage == Stage::Selecting) {
+        if (stage == Stage::Recognizing || stage == Stage::ScrollReady) return 0;
+        if (selectingRegion()) {
             updateSelection(wnd, windowAt(p));
             regionDrag = false;
         }
-        if (stage != Stage::Selecting) {
+        if (!selectingRegion()) {
             RECT bar = toolbar(selection);
             if (PtInRect(&bar, p)) {
                 UINT action = actionAt((p.x - bar.left) / cellWidth);
@@ -1419,10 +1915,10 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
                 return 0;
             }
         }
-        gesture = stage == Stage::Selecting ? 0 : hitHandle(p);
+        gesture = selectingRegion() ? 0 : hitHandle(p);
         if (!gesture && stage == Stage::Editing && PtInRect(&selection, p))
             gesture = 1;
-        if (gesture || stage == Stage::Selecting ||
+        if (gesture || selectingRegion() ||
             (stage == Stage::Redacting && PtInRect(&selection, p))) {
             cancelTranslation();
             ++revision;
@@ -1446,12 +1942,12 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     }
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
-        if (stage == Stage::Selecting && !dragging && msg == WM_MOUSEMOVE) {
+        if (selectingRegion() && !dragging && msg == WM_MOUSEMOVE) {
             updateSelection(wnd, windowAt(p));
             return 0;
         }
         if (dragging) {
-            if (stage == Stage::Selecting) {
+            if (selectingRegion()) {
                 int thresholdX = IsRectEmpty(&initialSelection) ? 1 : GetSystemMetrics(SM_CXDRAG);
                 int thresholdY = IsRectEmpty(&initialSelection) ? 1 : GetSystemMetrics(SM_CYDRAG);
                 regionDrag = regionDrag || std::abs(p.x - anchor.x) >= thresholdX ||
@@ -1467,9 +1963,11 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
             if (msg == WM_LBUTTONUP) {
                 dragging = false;
                 ReleaseCapture();
-                if (stage == Stage::Selecting) {
+                if (selectingRegion()) {
                     if (IsRectEmpty(&selection))
                         closeFrame();
+                    else if (stage == Stage::ScrollSelecting)
+                        prepareScrolling();
                     else if (extractingSelection)
                         extractToClipboard();
                     else if (captureForWorkbench || GetKeyState(VK_SHIFT) >= 0)
@@ -1491,7 +1989,7 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case WM_CAPTURECHANGED:
         if (dragging) {
             dragging = false;
-            if (stage == Stage::Selecting) {
+            if (selectingRegion()) {
                 POINT cursor{};
                 if (GetCursorPos(&cursor) && ScreenToClient(wnd, &cursor))
                     updateSelection(wnd, windowAt(cursor));
@@ -1507,7 +2005,7 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     case WM_KEYDOWN:
         if (key == VK_ESCAPE)
             closeFrame();
-        else if (!dragging && stage != Stage::Recognizing) {
+        else if (!dragging && stage != Stage::Recognizing && !scrollSessionActive()) {
             if (key == VK_RETURN)
                 run(Copy);
             if (key == 'S')
@@ -1530,6 +2028,14 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     return DefWindowProcW(wnd, msg, key, value);
 }
 LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
+    if (msg == WM_TIMER && key == scrollTimer) {
+        if (stage == Stage::Scrolling && !scrollPromptVisible) {
+            const auto result = scrolling.sample();
+            if (result == scroll_capture::Result::Added && scrollPreview)
+                InvalidateRect(scrollPreview, nullptr, FALSE);
+        }
+        return 0;
+    }
     if (msg == WM_TIMER && key == clipboardTimer) {
         if (stage == Stage::Recognizing && !clipboardText.empty() &&
             (copyText(clipboardText) || --clipboardAttempts == 0)) {
@@ -1602,6 +2108,87 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
     eraserCursor = LoadCursorW(app, MAKEINTRESOURCEW(102));
     extractCursor = LoadCursorW(app, MAKEINTRESOURCEW(103));
     if (!wcscmp(args, L"--self-test")) {
+        const RECT desktop{0, 0, 1280, 800}, scrollArea{360, 120, 1020, 620};
+        const auto controls = findScrollBar(scrollArea, desktop);
+        const auto livePreview = findScrollPreview(scrollArea, desktop, controls);
+        RECT obstruction{};
+        if (controls.top != scrollArea.bottom + scrollPanelGap || livePreview.right >= scrollArea.left ||
+            IsRectEmpty(&livePreview) || IntersectRect(&obstruction, &scrollArea, &controls) ||
+            IntersectRect(&obstruction, &scrollArea, &livePreview))
+            return 25;
+        const RECT leftEdge{0, 100, 850, 550};
+        if (findScrollPreview(leftEdge, desktop, findScrollBar(leftEdge, desktop)).left <= leftEdge.right)
+            return 25;
+        const auto readyButtons = scrollButtons(true), activeButtons = scrollButtons(false);
+        if (IsRectEmpty(&readyButtons[0]) || !IsRectEmpty(&readyButtons[1]) ||
+            IsRectEmpty(&activeButtons[0]) || IsRectEmpty(&activeButtons[1]))
+            return 25;
+        auto screenMask = scrollMaskRegion({-100, -20, 180, 140}, {-90, 2, -26, 74});
+        if (!screenMask) return 25;
+        const bool outsideOnly = PtInRegion(screenMask, 9, 22) && PtInRegion(screenMask, 74, 93) &&
+                                 !PtInRegion(screenMask, 10, 22) && !PtInRegion(screenMask, 73, 93);
+        DeleteObject(screenMask);
+        if (!outsideOnly) return 25;
+        scroll_capture::Session stitch;
+        stitch.w = 64;
+        stitch.h = 72;
+        auto makeScrollViewport = [&](int offset) {
+            std::vector<DWORD> result(size_t(stitch.w) * stitch.h);
+            for (int row = 0; row < stitch.h; ++row) {
+                const DWORD tone = row < 5 ? 200u : row >= stitch.h - 5 ? 220u : DWORD(row + offset);
+                std::fill_n(result.data() + size_t(row) * stitch.w, stitch.w, tone);
+            }
+            return result;
+        };
+        const auto firstViewport = makeScrollViewport(0), secondViewport = makeScrollViewport(20),
+                   thirdViewport = makeScrollViewport(40);
+        if (stitch.addFrame(firstViewport.data()) != scroll_capture::Result::Same ||
+            stitch.addFrame(secondViewport.data()) != scroll_capture::Result::Added ||
+            stitch.addFrame(thirdViewport.data()) != scroll_capture::Result::Added ||
+            stitch.addFrame(secondViewport.data(), true) != scroll_capture::Result::Gap || stitch.total != 112)
+            return 25;
+        HGLOBAL stitched = stitch.exportDib();
+        if (!stitched) return 25;
+        auto stitchedHeader = static_cast<const BITMAPINFOHEADER *>(GlobalLock(stitched));
+        bool continuous = stitchedHeader && stitchedHeader->biHeight == 112;
+        if (continuous) {
+            const auto stitchedPixels = reinterpret_cast<const DWORD *>(stitchedHeader + 1);
+            for (int y = 5; y < 107; ++y)
+                continuous = continuous && (stitchedPixels[size_t(111 - y) * 64] & 0xffffff) == DWORD(y);
+        }
+        if (stitchedHeader) GlobalUnlock(stitched);
+        GlobalFree(stitched);
+        stitch.reset();
+        if (!continuous) return 25;
+        stitch.w = 240;
+        stitch.h = 180;
+        auto makeArticleFrame = [&](int offset, DWORD animation) {
+            std::vector<DWORD> result(size_t(stitch.w) * stitch.h, 0xffffff);
+            for (int y = 0; y < stitch.h; ++y) {
+                for (int x = 0; x < stitch.w; ++x) {
+                    DWORD &pixel = result[size_t(y) * stitch.w + x];
+                    if (y < 18 || y >= stitch.h - 10) {
+                        pixel = 0x242424;
+                    } else if (x >= 154) {
+                        pixel = animation ^ (DWORD(y) << 12);
+                    } else if ((y + offset) % 16 < 9) {
+                        const unsigned glyph = unsigned(y + offset) * 48271u + unsigned(x / 3) * 7919u;
+                        if (((glyph ^ (glyph >> 7)) & 7u) < 3) pixel = 0x161616;
+                    }
+                }
+            }
+            return result;
+        };
+        const auto articleStart = makeArticleFrame(0, 0x880000),
+                   animatedArticle = makeArticleFrame(0, 0x6600),
+                   articleNext = makeArticleFrame(131, 0xff00),
+                   articleEnd = makeArticleFrame(197, 0xaa8800);
+        if (stitch.addFrame(articleStart.data()) != scroll_capture::Result::Same ||
+            stitch.addFrame(animatedArticle.data()) != scroll_capture::Result::Same ||
+            stitch.addFrame(articleNext.data()) != scroll_capture::Result::Added ||
+            stitch.addFrame(articleEnd.data()) != scroll_capture::Result::Added || stitch.total != 377)
+            return 25;
+        stitch.reset();
         windowTargets = {{20, 20, 80, 80}, {0, 0, 100, 100}};
         RECT front = windowAt({30, 30}), back = windowAt({10, 10}), outside = windowAt({100, 100});
         if (!EqualRect(&front, &windowTargets[0]) || !EqualRect(&back, &windowTargets[1]) ||
@@ -1671,6 +2258,18 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         if (Gdiplus::GdiplusStartup(&graphicsToken, &init, nullptr) != Gdiplus::Ok)
             return 6;
         {
+            Gdiplus::Bitmap buttons(scrollBarWidth, scrollBarHeight, PixelFormat32bppPARGB);
+            {
+                Gdiplus::Graphics g(&buttons);
+                paintScrollButtons(g, false);
+            }
+            Gdiplus::Color gap, corner, button;
+            buttons.GetPixel(62, scrollBarHeight / 2, &gap);
+            buttons.GetPixel(0, 0, &corner);
+            buttons.GetPixel(20, scrollBarHeight / 2, &button);
+            valid = valid && gap.GetA() == 0 && corner.GetA() == 0 && button.GetA() == 255;
+        }
+        {
             constexpr int previewWidth = 270, previewHeight = 88;
             const RECT layout{0, 0, previewWidth, previewHeight};
             capture_cards::Card sampleCard;
@@ -1718,6 +2317,23 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         valid = valid && GetPixel(preview, 30, 24) != RGB(255, 255, 255) &&
                 GetPixel(preview, 24, 24) == RGB(255, 255, 255) &&
                 GetPixel(snapshot, 30, 24) == RGB(255, 255, 255);
+        BitBlt(preview, 0, 0, 48, 48, snapshot, 0, 0, SRCCOPY);
+        tintOutsideScrollSelection(preview, {0, 0, 48, 48}, {26, 0, 34, 48});
+        const BYTE maskedWhite = 255 - scrollMaskOpacity;
+        valid = valid && GetPixel(preview, 25, 24) == RGB(maskedWhite, maskedWhite, maskedWhite) &&
+                GetPixel(preview, 26, 24) == RGB(255, 255, 255) &&
+                GetPixel(preview, 33, 24) == RGB(255, 255, 255) &&
+                GetPixel(preview, 34, 24) == RGB(maskedWhite, maskedWhite, maskedWhite);
+        prepareScrollBackdrop();
+        BitBlt(preview, 0, 0, 48, 48, snapshot, 0, 0, SRCCOPY);
+        const RECT opening{26, 0, 34, 48};
+        paintScrollBackdrop(preview, {0, 0, 48, 48}, &opening);
+        valid = valid && scrollBackdropSize.cx == 24 &&
+                GetRValue(GetPixel(preview, 22, 24)) > 0 &&
+                GetRValue(GetPixel(preview, 24, 24)) < maskedWhite &&
+                GetPixel(preview, 26, 24) == RGB(255, 255, 255);
+        scrollBackdrop.clear();
+        scrollBackdropSize = {};
         SelectObject(preview, previous);
         DeleteObject(previewBitmap);
         DeleteDC(preview);
@@ -1814,7 +2430,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         SendMessageW(first.window, WM_TIMER, capture_cards::motionTimer, 0);
         GetWindowRect(cards.front()->window, &second);
         valid = valid && cards.size() == 1 && second.top == cardArea.top + capture_cards::margin;
-        begin(true);
+        begin(CaptureKind::Full);
         if (cards.size() != 2) return 16;
         auto &floating = *cards.front();
         auto &leftCard = *cards.back();
@@ -1982,6 +2598,25 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                          originalBounds.bottom - originalBounds.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             image_editor::activate(image_editor::Solid);
             auto canvasPoint = [&](int x, int y) { return MAKELPARAM(editor.view.left + x, editor.view.top + y); };
+            POINT wheelPoint{editor.view.left + 40, editor.view.top + 30};
+            ClientToScreen(editor.window, &wheelPoint);
+            SendMessageW(editor.window, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA),
+                         MAKELPARAM(wheelPoint.x, wheelPoint.y));
+            valid = valid && editor.view.right - editor.view.left == 96 &&
+                    editor.view.bottom - editor.view.top == 72;
+            const auto zoomClick = MAKELPARAM(editor.zoomButton.left + 10, editor.zoomButton.top + 10);
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, zoomClick);
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, zoomClick);
+            valid = valid && editor.viewScale == 1.0 && editor.view.right - editor.view.left == 80;
+            Bitmap canvasEdge(12, 12, PixelFormat32bppARGB);
+            {
+                Graphics canvasGraphics(&canvasEdge);
+                canvasGraphics.Clear(Color(30, 30, 30));
+                image_editor::paintCanvasImage(canvasGraphics, {-(editor.view.left + 12), 5 - editor.view.bottom});
+            }
+            Color belowImage;
+            canvasEdge.GetPixel(6, 8, &belowImage);
+            valid = valid && belowImage.GetValue() == Color(30, 30, 30).GetValue();
             SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(22, 17));
             SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(54, 43));
             SendMessageW(editor.window, WM_LBUTTONUP, 0, canvasPoint(54, 43));
@@ -2020,11 +2655,12 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             valid = valid && editor.revision == mosaicRevision &&
                     image_editor::annotationColor().GetValue() == image_editor::swatchColor(9).GetValue();
             image_editor::applyText({3, 38}, L"Text");
+            auto flattenedText = image_editor::flattenAnnotations();
             bool chosenInkVisible = false;
             for (int y = 38; y < 60; ++y)
                 for (int x = 3; x < 47; ++x) {
                     Color pixel;
-                    if (editor.image->GetPixel(x, y, &pixel) == Ok)
+                    if (flattenedText && flattenedText->GetPixel(x, y, &pixel) == Ok)
                         chosenInkVisible |= pixel.GetValue() == image_editor::swatchColor(9).GetValue();
                 }
             valid = valid && chosenInkVisible;
@@ -2073,9 +2709,10 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                 valid = valid && pixel.GetR() >= ink.GetR() && pixel.GetG() >= ink.GetG() && pixel.GetB() >= ink.GetB();
             }
             Color cap, capCorner;
-            editor.image->GetPixel(57, 9, &cap);
+            editor.image->GetPixel(58, 9, &cap);
             editor.image->GetPixel(56, 6, &capCorner);
-            valid = valid && solidPixels >= 4 && cap.GetValue() == chosenColor && capCorner.GetR() == 255;
+            valid = valid && solidPixels >= 4 && solidPixels <= 5 &&
+                    cap.GetValue() == chosenColor && capCorner.GetR() == 255;
             image_editor::activate(image_editor::Undo);
             editor.image->GetPixel(66, 9, &brushHorizontal);
             editor.image->GetPixel(73, 19, &brushVertical);
@@ -2108,6 +2745,70 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                 image_editor::activate(image_editor::Undo);
                 valid = valid && editor.revision == before;
             }
+            const auto beforeText = editor.revision;
+            image_editor::activate(image_editor::Text);
+            valid = valid && editor.textInput && IsWindowVisible(editor.textInput);
+            auto draftWidth = [&] { return editor.textBox.right - editor.textBox.left; };
+            auto draftHeight = [&] { return editor.textBox.bottom - editor.textBox.top; };
+            valid = valid && draftWidth() == 100 && draftHeight() == 40;
+            SendMessageW(editor.textInput, EM_REPLACESEL, TRUE,
+                         reinterpret_cast<LPARAM>(L"Long line of editable text\r\nSecond line\r\nThird line"));
+            valid = valid && draftWidth() > 100 && draftHeight() > 40;
+            SetWindowTextW(editor.textInput, L"");
+            valid = valid && draftWidth() == 100 && draftHeight() == 40;
+            SetWindowTextW(editor.textInput, L"SCREEN");
+            POINT inside{8, 8};
+            MapWindowPoints(editor.textInput, editor.window, &inside, 1);
+            SendMessageW(editor.textInput, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 8));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(inside.x + 10, inside.y + 6));
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(inside.x + 10, inside.y + 6));
+            valid = valid && editor.textAnchor.x == 36 && editor.textAnchor.y == 26 &&
+                    editor.revision == beforeText;
+            image_editor::finishTextInput(true);
+            const auto insertedText = editor.revision;
+            valid = valid && !editor.textInput && insertedText != beforeText;
+            if (!editor.annotations.empty()) {
+                const auto &text = editor.annotations.back();
+                POINT hit{text.position.x + int(text.bounds.X) + 4, text.position.y + int(text.bounds.Y) + 4};
+                SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(hit.x, hit.y));
+                SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(hit.x - 8, hit.y - 4));
+                SendMessageW(editor.window, WM_LBUTTONUP, 0, canvasPoint(hit.x - 8, hit.y - 4));
+                valid = valid && text.position.x == 28 && text.position.y == 22 && editor.revision != insertedText;
+                image_editor::activate(image_editor::Undo);
+                valid = valid && text.position.x == 36 && text.position.y == 26 && editor.revision == insertedText;
+                image_editor::activate(image_editor::Redo);
+                valid = valid && text.position.x == 28 && text.position.y == 22;
+                image_editor::activate(image_editor::Undo);
+                auto click = canvasPoint(hit.x, hit.y);
+                SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, click);
+                SendMessageW(editor.window, WM_LBUTTONUP, 0, click);
+                wchar_t reopened[16]{};
+                GetWindowTextW(editor.textInput, reopened, ARRAYSIZE(reopened));
+                valid = valid && editor.textInput && wcscmp(reopened, L"SCREEN") == 0 &&
+                        editor.textFontHeight == -image_editor::annotationFontSize;
+                POINT draftPoint{8, 8};
+                MapWindowPoints(editor.textInput, editor.window, &draftPoint, 1);
+                UpdateWindow(editor.textInput);
+                SendMessageW(editor.textInput, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 8));
+                SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(draftPoint.x + 12, draftPoint.y));
+                UpdateWindow(editor.window);
+                valid = valid && editor.textAnchor.x == 48 && editor.textDragPreview &&
+                        !IsWindowVisible(editor.textInput);
+                SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(draftPoint.x, draftPoint.y));
+                SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(draftPoint.x, draftPoint.y));
+                valid = valid && !editor.textDragPreview && IsWindowVisible(editor.textInput) &&
+                        GetFocus() == editor.textInput;
+                SetWindowTextW(editor.textInput, L"Revised");
+                image_editor::finishTextInput(true);
+                valid = valid && *text.content == L"Revised" && text.position.x == 36;
+                image_editor::activate(image_editor::Undo);
+                valid = valid && *text.content == L"SCREEN" && editor.revision == insertedText;
+            }
+            image_editor::activate(image_editor::Undo);
+            image_editor::activate(image_editor::Text);
+            SetWindowTextW(editor.textInput, L"Discard");
+            SendMessageW(editor.textInput, WM_KEYDOWN, VK_ESCAPE, 0);
+            valid = valid && !editor.textInput && editor.revision == beforeText;
             image_editor::activate(image_editor::Translate);
             valid = valid && editor.picker == image_editor::Picker::Translation && IsWindowVisible(editor.pickerWindow);
             constexpr int choiceY = paletteEdge + image_editor::translationRowHeight + 8;
@@ -2116,13 +2817,85 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             SendMessageW(editor.pickerWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(paletteEdge + 4, choiceY));
             valid = valid && editor.picker == image_editor::Picker::None && editor.panelVisible &&
                     editor.outputTitle == L"译文 · 中译英";
+            const RECT body = translation_panel::bodyBounds(editor.panel);
+            RECT outputBounds{};
+            GetWindowRect(editor.output, &outputBounds);
+            MapWindowPoints(nullptr, editor.window, reinterpret_cast<POINT*>(&outputBounds), 2);
+            LOGFONTW outputFont{};
+            GetObjectW(editor.outputFont, sizeof(outputFont), &outputFont);
+            SetWindowTextW(editor.output, L"短译文");
+            valid = valid && EqualRect(&body, &outputBounds) && outputFont.lfHeight == -16 &&
+                    editor.outputScroll.thumb().maxLine == 0;
+            std::wstring overflowText;
+            for (int i = 0; i < 100; ++i) overflowText += L"一段测试译文。\r\n";
+            SetWindowTextW(editor.output, overflowText.c_str());
+            const auto scroll = editor.outputScroll.thumb();
+            valid = valid && scroll.maxLine > 0;
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(scroll.thumb.left + 2, scroll.thumb.top + 1));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(scroll.thumb.left + 2, scroll.track.bottom));
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, 0);
+            valid = valid && editor.outputScroll.thumb().thumb.bottom == scroll.track.bottom;
             image_editor::activate(image_editor::Done);
             valid = valid && capture_cards::cards.size() == 1 && !editor.dirty &&
                     capture_cards::cards.front()->source.cx == 80;
+            image_editor::replace(std::make_unique<Bitmap>(800, 600, PixelFormat32bppARGB));
+            image_editor::setZoom(4.0);
+            Bitmap canvasSample(64, 64, PixelFormat32bppARGB);
+            Graphics canvasSampleGraphics(&canvasSample);
+            image_editor::paintCanvasImage(canvasSampleGraphics);
+            const RECT viewport = image_editor::canvasViewport();
+            valid = valid && editor.preview &&
+                    editor.preview->GetWidth() == UINT(viewport.right - viewport.left) &&
+                    editor.preview->GetHeight() == UINT(viewport.bottom - viewport.top);
+            image_editor::show();
+            const RECT beforePan = editor.view;
+            const POINT panPoint{(viewport.left + viewport.right) / 2, (viewport.top + viewport.bottom) / 2};
+            image_editor::activate(image_editor::Freehand);
+            SendMessageW(editor.window, WM_SYSKEYDOWN, VK_MENU, 1);
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(panPoint.x + 24, panPoint.y - 60));
+            valid = valid && editor.panning && !editor.dragging &&
+                    editor.view.left == beforePan.left + 24 && editor.view.top == beforePan.top - 60;
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(panPoint.x + 24, panPoint.y - 5000));
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(panPoint.x + 24, panPoint.y - 5000));
+            SendMessageW(editor.window, WM_SYSKEYUP, VK_MENU, 0);
+            valid = valid && !editor.panning && !editor.dirty &&
+                    editor.view.bottom == viewport.bottom && editor.viewScale == 4.0;
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y));
+            valid = valid && editor.dragging;
+            SendMessageW(editor.window, WM_SYSKEYDOWN, VK_RMENU, 1);
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y + 32));
+            valid = valid && editor.panning && !editor.dragging && editor.view.bottom == viewport.bottom + 32;
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(panPoint.x, panPoint.y + 32));
+            SendMessageW(editor.window, WM_SYSKEYUP, VK_RMENU, 0);
+            valid = valid && !editor.panning && !editor.panAltDown && !editor.dirty;
+            const RECT panButton = editor.buttons[image_editor::Pan];
+            const auto panButtonPoint = MAKELPARAM(panButton.left + 10, panButton.top + 10);
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, panButtonPoint);
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, panButtonPoint);
+            const LONG topBeforeToolPan = editor.view.top;
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y + 40));
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(panPoint.x, panPoint.y + 40));
+            valid = valid && editor.tool == image_editor::Pan && !editor.panning &&
+                    editor.view.top == topBeforeToolPan + 40 && !editor.dirty;
+            image_editor::activate(image_editor::Freehand);
+            RAWKEYBOARD rawAlt{};
+            rawAlt.VKey = VK_MENU;
+            rawAlt.Flags = RI_KEY_E0;
+            image_editor::handleRawPanModifier(rawAlt);
+            const LONG beforeRawPan = editor.view.top;
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y));
+            SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(panPoint.x, panPoint.y + 25));
+            valid = valid && editor.panning && !editor.dragging && editor.view.top == beforeRawPan + 25;
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(panPoint.x, panPoint.y + 25));
+            rawAlt.Flags = RI_KEY_E0 | RI_KEY_BREAK;
+            image_editor::handleRawPanModifier(rawAlt);
+            valid = valid && editor.tool == image_editor::Freehand && !editor.rawAltKeys && !editor.dirty;
         }
         image_editor::shutdown();
         capture_cards::shutdown();
-        Gdiplus::GdiplusShutdown(graphicsToken);
         RECT work{-1920, 0, 0, 1040};
         for (RECT area : {RECT{-1900, 10, -1500, 210}, RECT{-300, 700, -10, 1025},
                           RECT{-1910, 20, -10, 1000}}) {
@@ -2143,16 +2916,16 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         SendMessageW(translation_panel::content,WM_VSCROLL,SB_PAGEDOWN,0);
         valid=valid && SendMessageW(translation_panel::content,EM_GETFIRSTVISIBLELINE,0,0)>0;
         auto panel=translation_panel::window;
-        auto thumb=translation_panel::scrollThumb(panel);
+        auto thumb=translation_panel::scrollbar.thumb();
         valid=valid && thumb.maxLine>0 && thumb.thumb.top>thumb.track.top;
         SendMessageW(panel,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(thumb.thumb.left+2,thumb.thumb.top+1));
         SendMessageW(panel,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(thumb.thumb.left+2,thumb.track.bottom));
         SendMessageW(panel,WM_LBUTTONUP,0,0);
-        auto bottom=translation_panel::scrollThumb(panel);
+        auto bottom=translation_panel::scrollbar.thumb();
         valid=valid && bottom.thumb.bottom==bottom.track.bottom;
         SendMessageW(panel,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),0);
         translation_panel::setText(L"短译文");
-        valid=valid && translation_panel::scrollThumb(panel).maxLine==0;
+        valid=valid && translation_panel::scrollbar.thumb().maxLine==0;
         translation_panel::setText(L"译文\n你好");
         auto sectionStyle=[](LONG first,bool heading){
             auto edit=translation_panel::content;
@@ -2174,6 +2947,35 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         overlay = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0,
                                   owner, nullptr, app, nullptr);
         if (!overlay) return 17;
+        hotkeyIds[3] = 445;
+        ownerProc(owner, WM_HOTKEY, 445, 0);
+        valid = valid && stage == Stage::ScrollSelecting && IsWindowVisible(overlay);
+        ownerProc(owner, WM_HOTKEY, 445, 0);
+        run(Region);
+        valid = valid && stage == Stage::ScrollSelecting;
+        frameProc(overlay, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        frameProc(overlay, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(170, 80));
+        frameProc(overlay, WM_LBUTTONUP, 0, MAKELPARAM(170, 80));
+        valid = valid && stage == Stage::ScrollReady && IsWindowVisible(scrollControls) && !scrolling.frame &&
+                scrollMaskPrepared && !IsWindowVisible(scrollMask);
+        ownerProc(owner, WM_HOTKEY, 445, 0);
+        run(Full);
+        valid = valid && stage == Stage::ScrollReady && IsWindowVisible(scrollControls);
+        frameProc(overlay, WM_KEYDOWN, VK_ESCAPE, 0);
+        stage = Stage::Scrolling;
+        ownerProc(owner, WM_HOTKEY, 445, 0);
+        run(ExtractRegion);
+        valid = valid && stage == Stage::Scrolling && !scrolling.frame;
+        closeFrame();
+        if (scrollControls) {
+            DestroyWindow(scrollControls);
+            scrollControls = nullptr;
+        }
+        if (scrollMask) {
+            DestroyWindow(scrollMask);
+            scrollMask = nullptr;
+        }
+        hotkeyIds[3] = 0;
         run(Region);
         selection = {0, 0, width, height};
         frameProc(overlay, WM_SETCURSOR, 0, HTCLIENT);
@@ -2227,12 +3029,19 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                            KEY_READ|KEY_WRITE,nullptr,&testKey,&disposition)!=ERROR_SUCCESS ||
            disposition!=REG_CREATED_NEW_KEY)return 10;
         DWORD legacy = MAKELONG(defaults[2], defaults[1]);
-        WORD migrated[shortcutCount] = {defaults[0], defaults[1], defaults[2]};
+        WORD migrated[shortcutCount] = {defaults[0], defaults[1], defaults[2], defaults[3]};
         valid = valid && RegSetValueExW(testKey, L"Shortcuts", 0, REG_DWORD,
                                         reinterpret_cast<const BYTE *>(&legacy), sizeof(legacy)) == ERROR_SUCCESS;
         readShortcuts(tempPath.c_str(), migrated);
         valid = valid && migrated[0] == defaults[2] && migrated[1] == defaults[1] &&
-                migrated[2] == MAKEWORD('T', MOD_CONTROL | MOD_ALT);
+                migrated[2] == MAKEWORD('T', MOD_CONTROL | MOD_ALT) && migrated[3] == defaults[3];
+        const ULONGLONG oldPacked = ULONGLONG(defaults[3]) | (ULONGLONG(defaults[1]) << 16) |
+                                    (ULONGLONG(defaults[2]) << 32);
+        valid = valid && RegSetValueExW(testKey, L"ShortcutsV2", 0, REG_QWORD,
+                                        reinterpret_cast<const BYTE *>(&oldPacked), sizeof(oldPacked)) == ERROR_SUCCESS;
+        readShortcuts(tempPath.c_str(), migrated);
+        valid = valid && migrated[0] == defaults[3] && migrated[1] == defaults[1] &&
+                migrated[2] == defaults[2] && migrated[3] == MAKEWORD('G', MOD_CONTROL | MOD_ALT);
         toggleStartup(home,tempPath.c_str());
         wchar_t launch[MAX_PATH+32]{},file[MAX_PATH]{};
         DWORD launchSize=sizeof(launch);
@@ -2246,6 +3055,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         SendMessageW(home,WM_CLOSE,0,0);
         valid=valid && IsWindow(home) && !IsWindowVisible(home);
         DestroyWindow(home);
+        Gdiplus::GdiplusShutdown(graphicsToken);
         return valid ? 0 : 4;
     }
     HANDLE instance=CreateMutexW(nullptr,FALSE,L"Local\\SCREEN.Desktop.Home");
@@ -2309,12 +3119,18 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
     if(wcscmp(args,L"--background")!=0)openPage(false);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (image_editor::state.window &&
+            (msg.hwnd == image_editor::state.window || IsChild(image_editor::state.window, msg.hwnd)) &&
+            image_editor::handlePanModifier(msg.message, msg.wParam)) continue;
         if (image_editor::handleHistoryShortcut(msg)) continue;
         if(IsWindowVisible(home) && IsDialogMessageW(home,&msg))continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     closeFrame();
+    if (scrollControls) DestroyWindow(scrollControls);
+    if (scrollMask) DestroyWindow(scrollMask);
+    if (scrollPreview) DestroyWindow(scrollPreview);
     image_editor::shutdown();
     capture_cards::shutdown();
     if (SUCCEEDED(ole)) OleUninitialize();

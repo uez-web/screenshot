@@ -4,16 +4,16 @@
 namespace image_editor {
 using namespace Gdiplus;
 
-enum Tool { Screenshot, Import, Extract, Translate, Freehand, Outline, Solid, Circle,
+enum Tool { Screenshot, Import, Extract, Translate, Pan, Freehand, Outline, Solid, Circle,
             Line, Arrow, Mosaic, Text, ColorPicker, Undo, Redo, Save, Done,
             MinimizeWindow, MaximizeWindow, CloseWindow, ToolCount };
 constexpr const wchar_t *labels[] = {L"截图", L"导入图片", L"提取文案", L"文案翻译",
-    L"画笔", L"空心矩形", L"实心矩形", L"空心圆", L"直线", L"箭头", L"马赛克", L"插入文案", L"颜色",
+    L"移动画布", L"画笔", L"空心矩形", L"实心矩形", L"空心圆", L"直线", L"箭头", L"马赛克", L"插入文案", L"颜色",
     L"撤销 (Ctrl+Z)", L"重做 (Ctrl+Y)", L"保存", L"完成",
     L"最小化", L"最大化 / 还原", L"关闭"};
 struct ToolGroup { Tool first, last; };
 constexpr ToolGroup toolGroups[] = {{Screenshot, Import}, {Extract, Translate},
-                                    {Freehand, Text}, {ColorPicker, ColorPicker}, {Undo, Redo}};
+                                    {Pan, Pan}, {Freehand, Text}, {ColorPicker, ColorPicker}, {Undo, Redo}};
 constexpr COLORREF palette[] = {
     RGB(232, 54, 56), RGB(245, 125, 38), RGB(249, 180, 37), RGB(248, 222, 69),
     RGB(145, 201, 60), RGB(49, 175, 86), RGB(22, 147, 104), RGB(32, 181, 171),
@@ -45,6 +45,7 @@ constexpr int shadowSpread = 14;
 constexpr int shadowDrop = 3;
 constexpr BYTE windowShade = 21;
 constexpr int footerHeight = 34;
+constexpr int footerInset = 12;
 constexpr int margin = 20;
 constexpr int tile = 14;
 
@@ -54,14 +55,28 @@ struct Hooks {
     bool (*done)(HGLOBAL);
 };
 struct MosaicCell { Rect bounds; Color color; };
+struct TextAnnotation {
+    std::shared_ptr<GraphicsPath> glyphs;
+    std::shared_ptr<const std::wstring> content;
+    RectF bounds;
+    POINT position{};
+    Color ink;
+};
+constexpr size_t noTextAnnotation = size_t(-1);
+constexpr int annotationFontSize = 18;
+constexpr wchar_t annotationFontFamily[] = L"Microsoft YaHei UI";
 struct EditPatch {
     Rect region;
     std::vector<DWORD> pixels;
+    size_t textIndex{noTextAnnotation};
+    TextAnnotation text;
     uint64_t before{}, after{};
 };
 struct Editor {
     Hooks hooks{};
     HWND window{}, output{}, tooltip{}, shadow{}, pickerWindow{};
+    HFONT outputFont{};
+    translation_panel::TextScroll outputScroll;
     HICON logo{};
     SIZE framedSize{}, shadowSize{};
     RECT resizeBounds{};
@@ -70,7 +85,15 @@ struct Editor {
     bool syncingFrame{}, roundedFrame{};
     std::unique_ptr<Bitmap> image, preview;
     std::array<RECT, ToolCount> buttons{};
-    RECT canvas{}, view{}, panel{}, panelClose{};
+    RECT canvas{}, view{}, panel{}, panelClose{}, zoomButton{};
+    double zoom{}, viewScale{1.0};
+    POINT viewOffset{};
+    POINT lastPanPoint{};
+    bool panning{}, panAltDown{};
+    bool rawKeyboardRegistered{};
+    unsigned rawAltKeys{};
+    int zoomWheelDelta{};
+    bool zoomHot{}, zoomPressed{};
     int toolbarBottom{toolbarHeight};
     Tool tool{Outline};
     size_t colorIndex{};
@@ -80,6 +103,17 @@ struct Editor {
     int hovered{-1}, pressed{-1};
     bool dragging{}, dirty{}, panelVisible{};
     POINT anchor{}, current{};
+    HWND textInput{};
+    HBRUSH textBackdrop{};
+    HFONT textFont{};
+    int textFontHeight{};
+    std::vector<TextAnnotation> annotations;
+    size_t movingText{noTextAnnotation};
+    size_t editingText{noTextAnnotation};
+    Color draftInk;
+    POINT textAnchor{}, textDragOffset{}, textPress{};
+    RECT textBox{};
+    bool draggingText{}, textDragMoved{}, textDragPreview{};
     std::vector<Point> brushPath;
     std::unique_ptr<Bitmap> gestureRaster;
     Rect gestureRasterBounds;
@@ -108,12 +142,6 @@ inline Color swatchColor(size_t index) {
 
 inline Color annotationColor() { return swatchColor(state.colorIndex); }
 
-inline Color annotationContrast() {
-    auto ink = annotationColor();
-    int luminance = 54 * ink.GetR() + 183 * ink.GetG() + 19 * ink.GetB();
-    return luminance < 75 * 256 ? Color(245, 245, 245) : Color(20, 20, 20);
-}
-
 inline void fill(HDC dc, const RECT &r, BYTE shade) {
     SetDCBrushColor(dc, theme::gray(shade));
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -130,11 +158,12 @@ inline void roundedToolbarRect(Graphics &g, Brush &brush, float x, float y, floa
     g.FillPath(&brush, &path);
 }
 
-inline void label(Graphics &g, const wchar_t *text, RectF r, float size, Color color, bool center = false) {
+inline void label(Graphics &g, const wchar_t *text, RectF r, float size, Color color,
+                  StringAlignment alignment = StringAlignmentNear) {
     Font font(L"Microsoft YaHei UI", size, FontStyleRegular, UnitPixel);
     StringFormat format;
     format.SetLineAlignment(StringAlignmentCenter);
-    if (center) format.SetAlignment(StringAlignmentCenter);
+    format.SetAlignment(alignment);
     SolidBrush ink(color);
     g.DrawString(text, -1, &font, r, &format, &ink);
 }
@@ -148,7 +177,7 @@ inline void buttonLabel(Graphics &g, const wchar_t *text, RECT r, Color color) {
                          StringFormat::GenericTypographic()) != Ok ||
         glyphs.GetBounds(&inkBounds) != Ok || inkBounds.IsEmptyArea()) {
         label(g, text, {float(r.left), float(r.top), float(r.right - r.left), float(r.bottom - r.top)},
-              size, color, true);
+              size, color, StringAlignmentCenter);
         return;
     }
     Matrix offset;
@@ -202,6 +231,16 @@ inline void icon(Graphics &g, Tool tool, Color color) {
         g.DrawLine(&p, 14, 8, 19, 18);
         g.DrawLine(&p, 12, 14, 17, 14);
         break;
+    case Pan: {
+        g.DrawLine(&p, 2, 10, 18, 10);
+        g.DrawLine(&p, 10, 2, 10, 18);
+        const Point arrows[][3] = {
+            {{6, 6}, {2, 10}, {6, 14}}, {{14, 6}, {18, 10}, {14, 14}},
+            {{6, 6}, {10, 2}, {14, 6}}, {{6, 14}, {10, 18}, {14, 14}}
+        };
+        for (const auto &arrow : arrows) g.DrawLines(&p, arrow, ARRAYSIZE(arrow));
+        break;
+    }
     case Freehand: {
         Point bristles[] = {{3, 17}, {4, 12}, {7, 10}, {10, 13}, {8, 16}, {3, 17}};
         Point handle[] = {{7, 10}, {15, 2}, {18, 5}, {10, 13}};
@@ -259,9 +298,137 @@ inline void icon(Graphics &g, Tool tool, Color color) {
     }
 }
 
-inline void layout() {
+constexpr int textBoxInset = 10;
+constexpr int textBoxVerticalInset = 7;
+
+inline void syncTextInputFont() {
+    int fontHeight = -std::max(1, MulDiv(annotationFontSize, state.view.bottom - state.view.top, imageHeight()));
+    if (state.textFontHeight == fontHeight) return;
+    LOGFONTW settings{};
+    wcscpy_s(settings.lfFaceName, annotationFontFamily);
+    settings.lfHeight = fontHeight;
+    settings.lfWeight = FW_NORMAL;
+    settings.lfCharSet = DEFAULT_CHARSET;
+    settings.lfOutPrecision = OUT_TT_PRECIS;
+    settings.lfQuality = ANTIALIASED_QUALITY;
+    HFONT font = CreateFontIndirectW(&settings);
+    if (!font) return;
+    SendMessageW(state.textInput, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    if (state.textFont) DeleteObject(state.textFont);
+    state.textFont = font;
+    state.textFontHeight = fontHeight;
+}
+
+inline void resetTextBackdrop() {
+    if (state.textBackdrop) DeleteObject(state.textBackdrop);
+    state.textBackdrop = nullptr;
+}
+
+inline void positionTextControl() {
+    const RECT &box = state.textBox;
+    resetTextBackdrop();
+    SetWindowPos(state.textInput, nullptr, box.left + textBoxInset, box.top + textBoxVerticalInset,
+                 box.right - box.left - 2 * textBoxInset, box.bottom - box.top - 2 * textBoxVerticalInset,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    InvalidateRect(state.textInput, nullptr, TRUE);
+}
+
+inline void placeTextBox(int boxWidth, int boxHeight) {
+    const RECT &view = state.view;
+    const RECT &canvas = state.canvas;
+    int x = view.left + MulDiv(state.textAnchor.x, view.right - view.left, imageWidth());
+    int y = view.top + MulDiv(state.textAnchor.y, view.bottom - view.top, imageHeight());
+    x = std::clamp(x, int(canvas.left), int(std::max(canvas.left, canvas.right - boxWidth)));
+    y = std::clamp(y, int(canvas.top), int(std::max(canvas.top, canvas.bottom - boxHeight)));
+    const RECT previous = state.textBox;
+    state.textBox = {x, y, x + boxWidth, y + boxHeight};
+    if (EqualRect(&previous, &state.textBox)) return;
+    if (!state.textDragPreview) positionTextControl();
+    InvalidateRect(state.window, &previous, FALSE);
+    InvalidateRect(state.window, &state.textBox, FALSE);
+}
+
+inline void restoreTextControlAfterDrag() {
+    if (!state.textDragPreview) return;
+    state.textDragPreview = false;
+    positionTextControl();
+    ShowWindow(state.textInput, SW_SHOWNA);
+    InvalidateRect(state.window, &state.textBox, FALSE);
+}
+
+inline void layoutTextInput() {
+    if (!state.textInput || IsRectEmpty(&state.view)) return;
+    syncTextInputFont();
+    const RECT &canvas = state.canvas;
+    wchar_t text[1001]{};
+    int length = GetWindowTextW(state.textInput, text, ARRAYSIZE(text));
+    RECT measured{};
+    TEXTMETRICW metrics{};
+    HDC dc = GetDC(state.textInput);
+    if (dc) {
+        auto font = reinterpret_cast<HFONT>(SendMessageW(state.textInput, WM_GETFONT, 0, 0));
+        auto previous = font ? SelectObject(dc, font) : nullptr;
+        GetTextMetricsW(dc, &metrics);
+        if (length) DrawTextW(dc, text, length, &measured, DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS);
+        if (previous) SelectObject(dc, previous);
+        ReleaseDC(state.textInput, dc);
+    }
+    const int boxWidth = std::clamp(int(measured.right) + 2 * textBoxInset + 4, 100,
+                                    int(std::max(100L, canvas.right - canvas.left)));
+    const int maxHeight = std::max(40L, canvas.bottom - canvas.top);
+    const RECT previous = state.textBox;
+    int boxHeight = std::clamp(int(previous.bottom - previous.top), 40, maxHeight);
+    if (boxWidth != previous.right - previous.left) {
+        // Let the native edit control wrap at the new width before counting lines.
+        SetWindowPos(state.textInput, nullptr, 0, 0, boxWidth - 2 * textBoxInset,
+                     boxHeight - 2 * textBoxVerticalInset, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+    int lines = int(SendMessageW(state.textInput, EM_GETLINECOUNT, 0, 0));
+    boxHeight = std::clamp(lines * int(std::max(1L, metrics.tmHeight)) + 2 * textBoxVerticalInset + 2, 40, maxHeight);
+    placeTextBox(boxWidth, boxHeight);
+}
+
+inline RECT canvasViewport() {
+    RECT viewport = state.canvas;
+    InflateRect(&viewport, -margin, -margin);
+    return viewport;
+}
+
+inline bool layoutImageView(const POINT *zoomAnchor = nullptr, bool canvasChanged = false) {
+    RECT fit{};
+    if (state.image) {
+        const RECT viewport = canvasViewport();
+        const int availableW = std::max(1L, viewport.right - viewport.left);
+        const int availableH = std::max(1L, viewport.bottom - viewport.top);
+        state.viewScale = state.zoom > 0 ? state.zoom :
+            std::min({double(availableW) / imageWidth(), double(availableH) / imageHeight(), 1.0});
+        const int w = std::max(1, int(std::lround(imageWidth() * state.viewScale)));
+        const int h = std::max(1, int(std::lround(imageHeight() * state.viewScale)));
+        const int centerX = (viewport.left + viewport.right - w) / 2;
+        const int centerY = (viewport.top + viewport.bottom - h) / 2;
+        int left = centerX + state.viewOffset.x, top = centerY + state.viewOffset.y;
+        if (zoomAnchor && !IsRectEmpty(&state.view)) {
+            left = zoomAnchor->x - MulDiv(zoomAnchor->x - state.view.left, w, state.view.right - state.view.left);
+            top = zoomAnchor->y - MulDiv(zoomAnchor->y - state.view.top, h, state.view.bottom - state.view.top);
+        }
+        left = w > availableW ? std::clamp(left, int(viewport.right - w), int(viewport.left)) : centerX;
+        top = h > availableH ? std::clamp(top, int(viewport.bottom - h), int(viewport.top)) : centerY;
+        state.viewOffset = {left - centerX, top - centerY};
+        fit = {left, top, left + w, top + h};
+    }
+    if (EqualRect(&fit, &state.view) && !canvasChanged) return false;
+    state.preview.reset();
+    state.view = fit;
+    resetTextBackdrop();
+    layoutTextInput();
+    if (state.textInput) InvalidateRect(state.textInput, nullptr, TRUE);
+    return true;
+}
+
+inline void layout(const POINT *zoomAnchor = nullptr) {
     RECT client{};
     GetClientRect(state.window, &client);
+    const RECT oldCanvas = state.canvas;
     constexpr int buttonWidth = preferredButtonWidth;
     const int windowControlsLeft = client.right - 8 - 3 * (buttonWidth + 2);
     int x = 46, y = toolTop;
@@ -292,28 +459,17 @@ inline void layout() {
         x += buttonWidth + 2;
     }
     state.canvas = {0, state.toolbarBottom, client.right, client.bottom - footerHeight};
+    state.zoomButton = {footerInset, client.bottom - footerHeight + 4, footerInset + 60, client.bottom - 4};
     if (state.panelVisible) {
         state.panel = {client.right - 308, state.toolbarBottom, client.right, client.bottom - footerHeight};
-        state.panelClose = {client.right - 43, state.toolbarBottom + 8, client.right - 13, state.toolbarBottom + 38};
+        const int right = client.right - translation_panel::panelPadding;
+        state.panelClose = {right - 30, state.toolbarBottom + 8, right, state.toolbarBottom + 38};
         state.canvas.right = state.panel.left;
-        SetWindowPos(state.output, nullptr, state.panel.left + 14, state.panel.top + 50, 280,
-                     std::max(1L, state.panel.bottom - state.panel.top - 66), SWP_NOZORDER | SWP_NOACTIVATE);
+        const RECT body = translation_panel::bodyBounds(state.panel);
+        SetWindowPos(state.output, nullptr, body.left, body.top, std::max(1L, body.right - body.left),
+                     std::max(1L, body.bottom - body.top), SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    RECT fit{};
-    if (state.image) {
-        int availableW = std::max(1L, state.canvas.right - state.canvas.left - 2 * margin);
-        int availableH = std::max(1L, state.canvas.bottom - state.canvas.top - 2 * margin);
-        double scale = std::min({double(availableW) / imageWidth(), double(availableH) / imageHeight(), 1.0});
-        int w = std::max(1, int(std::lround(imageWidth() * scale)));
-        int h = std::max(1, int(std::lround(imageHeight() * scale)));
-        int left = (state.canvas.left + state.canvas.right - w) / 2;
-        int top = (state.canvas.top + state.canvas.bottom - h) / 2;
-        fit = {left, top, left + w, top + h};
-    }
-    if (fit.right - fit.left != state.view.right - state.view.left ||
-        fit.bottom - fit.top != state.view.bottom - state.view.top)
-        state.preview.reset();
-    state.view = fit;
+    layoutImageView(zoomAnchor, !EqualRect(&oldCanvas, &state.canvas));
     if (state.tooltip) {
         for (UINT_PTR i = 0; i < ToolCount; ++i) {
             TOOLINFOW tip{sizeof(tip)};
@@ -325,8 +481,98 @@ inline void layout() {
     }
 }
 
+inline void setZoom(double scale, const POINT *zoomAnchor = nullptr) {
+    state.zoom = scale;
+    if (!zoomAnchor) state.viewOffset = {};
+    layout(zoomAnchor);
+    InvalidateRect(state.window, nullptr, FALSE);
+}
+
+inline bool canZoom() {
+    return state.image && !state.dragging && !state.draggingText && !state.resizeEdge && !state.panning;
+}
+
+inline bool canPan() {
+    if (!canZoom()) return false;
+    const RECT viewport = canvasViewport();
+    return state.view.right - state.view.left > viewport.right - viewport.left ||
+           state.view.bottom - state.view.top > viewport.bottom - viewport.top;
+}
+
+inline bool isAltKey(WPARAM key) {
+    return key == VK_MENU || key == VK_LMENU || key == VK_RMENU;
+}
+
+inline bool setRawKeyboardTarget(HWND target) {
+    const RAWINPUTDEVICE device{0x01, 0x06, target ? 0u : DWORD(RIDEV_REMOVE), target};
+    return RegisterRawInputDevices(&device, 1, sizeof(device)) != FALSE;
+}
+
+inline void handleRawPanModifier(const RAWKEYBOARD &keyboard) {
+    if (!isAltKey(keyboard.VKey)) return;
+    const unsigned key = keyboard.VKey == VK_RMENU ||
+                         (keyboard.VKey == VK_MENU && (keyboard.Flags & RI_KEY_E0)) ? 2u : 1u;
+    const unsigned previous = state.rawAltKeys;
+    if (keyboard.Flags & RI_KEY_BREAK) state.rawAltKeys &= ~key;
+    else state.rawAltKeys |= key;
+    if (previous != state.rawAltKeys) InvalidateRect(state.window, nullptr, FALSE);
+}
+
+inline bool handlePanModifier(UINT message, WPARAM key) {
+    if (!isAltKey(key)) return false;
+    switch (message) {
+        case WM_SYSKEYDOWN: case WM_KEYDOWN:
+            if (!state.panAltDown) InvalidateRect(state.window, nullptr, FALSE);
+            state.panAltDown = true;
+            return true;
+        case WM_SYSKEYUP: case WM_KEYUP:
+            if (state.panAltDown) InvalidateRect(state.window, nullptr, FALSE);
+            state.panAltDown = false;
+            return true;
+        default: return false;
+    }
+}
+
+inline bool panModifierHeld() {
+    return state.panAltDown || state.rawAltKeys ||
+           GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_LMENU) < 0 ||
+           GetAsyncKeyState(VK_RMENU) < 0 || GetKeyState(VK_MENU) < 0;
+}
+
+inline void beginCanvasPan(POINT p) {
+    state.lastPanPoint = p;
+    state.panning = true;
+    if (GetFocus() != state.window) SetFocus(state.window);
+    if (GetCapture() != state.window) SetCapture(state.window);
+    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+    if (state.textInput) {
+        state.textDragPreview = true;
+        ShowWindow(state.textInput, SW_HIDE);
+        InvalidateRect(state.window, &state.textBox, FALSE);
+    }
+}
+
+inline void moveCanvasPan(POINT p) {
+    state.viewOffset.x += p.x - state.lastPanPoint.x;
+    state.viewOffset.y += p.y - state.lastPanPoint.y;
+    state.lastPanPoint = p;
+    if (layoutImageView()) InvalidateRect(state.window, &state.canvas, FALSE);
+}
+
+inline void endCanvasPan() {
+    if (!state.panning) return;
+    state.panning = false;
+    state.preview.reset();
+    InvalidateRect(state.window, &state.canvas, FALSE);
+}
+
+inline bool hitsCanvasImage(POINT p) {
+    const RECT viewport = canvasViewport();
+    return PtInRect(&viewport, p) && PtInRect(&state.view, p);
+}
+
 inline bool drawingTool(Tool tool) {
-    return tool >= Freehand && tool <= Text;
+    return tool >= Pan && tool <= Text;
 }
 
 inline void extendBrush(POINT p) {
@@ -343,7 +589,7 @@ inline void drawGesture(Graphics &g) {
         return;
     }
     g.SetSmoothingMode(SmoothingModeAntiAlias);
-    const float thickness = std::clamp(float(std::min(imageWidth(), imageHeight())) / 240, 2.0f, 6.0f) + 4.0f;
+    const float thickness = std::clamp(float(std::min(imageWidth(), imageHeight())) / 240, 2.0f, 6.0f) + 3.0f;
     Pen pen(annotationColor(), thickness);
     pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
     pen.SetLineJoin(LineJoinRound);
@@ -427,29 +673,58 @@ inline POINT imagePoint(POINT p) {
             std::clamp(MulDiv(p.y - state.view.top, imageHeight(), h), 0, imageHeight() - 1)};
 }
 
+inline size_t textAnnotationAt(POINT client) {
+    if (state.tool != Text || !hitsCanvasImage(client)) return noTextAnnotation;
+    const POINT p = imagePoint(client);
+    for (size_t i = state.annotations.size(); i > 0; --i) {
+        const auto &text = state.annotations[i - 1];
+        RectF bounds = text.bounds;
+        bounds.Offset(float(text.position.x), float(text.position.y));
+        bounds.Inflate(3, 3);
+        if (bounds.Contains(float(p.x), float(p.y))) return i - 1;
+    }
+    return noTextAnnotation;
+}
+
+inline void beginTextDrag(POINT cursor, POINT position) {
+    const RECT &view = state.view;
+    state.textAnchor = position;
+    state.textPress = cursor;
+    state.textDragMoved = false;
+    state.textDragOffset = {cursor.x - view.left - MulDiv(position.x, view.right - view.left, imageWidth()),
+                            cursor.y - view.top - MulDiv(position.y, view.bottom - view.top, imageHeight())};
+    state.draggingText = true;
+    SetCapture(state.window);
+}
+
 inline void invalidateEdit() {
     state.preview.reset();
     state.dirty = state.revision != state.savedRevision;
     InvalidateRect(state.window, nullptr, FALSE);
 }
 
-inline bool recordEdit(Rect requested) {
+inline bool recordEdit(Rect requested, size_t textIndex = noTextAnnotation) {
     Rect region;
-    if (!Rect::Intersect(region, requested, Rect(0, 0, imageWidth(), imageHeight()))) return false;
     EditPatch patch;
-    patch.region = region;
-    try {
-        patch.pixels.resize(size_t(region.Width) * region.Height);
-    } catch (...) {
-        return false;
+    patch.textIndex = textIndex;
+    if (textIndex == noTextAnnotation) {
+        if (!Rect::Intersect(region, requested, Rect(0, 0, imageWidth(), imageHeight()))) return false;
+        patch.region = region;
+        try {
+            patch.pixels.resize(size_t(region.Width) * region.Height);
+        } catch (...) {
+            return false;
+        }
+        BitmapData data{};
+        if (state.image->LockBits(&region, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) return false;
+        for (int y = 0; y < region.Height; ++y) {
+            auto row = static_cast<const BYTE *>(data.Scan0) + ptrdiff_t(y) * data.Stride;
+            memcpy(patch.pixels.data() + size_t(y) * region.Width, row, size_t(region.Width) * sizeof(DWORD));
+        }
+        state.image->UnlockBits(&data);
+    } else if (textIndex < state.annotations.size()) {
+        patch.text = state.annotations[textIndex];
     }
-    BitmapData data{};
-    if (state.image->LockBits(&region, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) return false;
-    for (int y = 0; y < region.Height; ++y) {
-        auto row = static_cast<const BYTE *>(data.Scan0) + ptrdiff_t(y) * data.Stride;
-        memcpy(patch.pixels.data() + size_t(y) * region.Width, row, size_t(region.Width) * sizeof(DWORD));
-    }
-    state.image->UnlockBits(&data);
     patch.before = state.revision;
     patch.after = state.nextRevision + 1;
     try {
@@ -473,25 +748,37 @@ inline bool recordEdit(Rect requested) {
 inline void stepHistory(bool redo) {
     auto &from = redo ? state.redo : state.undo;
     auto &to = redo ? state.undo : state.redo;
-    if (!state.image || state.dragging || from.empty()) return;
+    if (!state.image || state.dragging || state.draggingText || from.empty()) return;
     try {
         to.emplace_back();
     } catch (...) {
         return;
     }
     auto &patch = from.back();
-    BitmapData data{};
-    if (state.image->LockBits(&patch.region, ImageLockModeRead | ImageLockModeWrite,
-                              PixelFormat32bppARGB, &data) != Ok) {
-        to.pop_back();
-        return;
+    if (patch.textIndex != noTextAnnotation) {
+        if (!patch.text.glyphs) {
+            patch.text = std::move(state.annotations.back());
+            state.annotations.pop_back();
+        } else if (patch.textIndex == state.annotations.size()) {
+            // Undo removes the last annotation and keeps capacity for redo.
+            state.annotations.push_back(std::move(patch.text));
+        } else {
+            std::swap(patch.text, state.annotations[patch.textIndex]);
+        }
+    } else {
+        BitmapData data{};
+        if (state.image->LockBits(&patch.region, ImageLockModeRead | ImageLockModeWrite,
+                                  PixelFormat32bppARGB, &data) != Ok) {
+            to.pop_back();
+            return;
+        }
+        for (int y = 0; y < patch.region.Height; ++y) {
+            auto row = reinterpret_cast<DWORD *>(static_cast<BYTE *>(data.Scan0) + ptrdiff_t(y) * data.Stride);
+            std::swap_ranges(row, row + patch.region.Width,
+                             patch.pixels.data() + size_t(y) * patch.region.Width);
+        }
+        state.image->UnlockBits(&data);
     }
-    for (int y = 0; y < patch.region.Height; ++y) {
-        auto row = reinterpret_cast<DWORD *>(static_cast<BYTE *>(data.Scan0) + ptrdiff_t(y) * data.Stride);
-        std::swap_ranges(row, row + patch.region.Width,
-                         patch.pixels.data() + size_t(y) * patch.region.Width);
-    }
-    state.image->UnlockBits(&data);
     state.revision = redo ? patch.after : patch.before;
     to.back() = std::move(patch);
     from.pop_back();
@@ -576,8 +863,34 @@ inline std::unique_ptr<Bitmap> rasterize(Bitmap &input) {
     return result;
 }
 
+inline void paintAnnotations(Graphics &graphics, bool preview = false) {
+    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+    for (size_t i = 0; i < state.annotations.size(); ++i) {
+        if (preview && state.editingText == i) continue;
+        const auto &text = state.annotations[i];
+        const POINT position = preview && state.movingText == i ? state.textAnchor : text.position;
+        auto saved = graphics.Save();
+        graphics.TranslateTransform(float(position.x), float(position.y));
+        SolidBrush ink(text.ink);
+        graphics.FillPath(&ink, text.glyphs.get());
+        graphics.Restore(saved);
+    }
+}
+
+inline std::unique_ptr<Bitmap> flattenAnnotations() {
+    std::unique_ptr<Bitmap> result(state.image->Clone(Rect(0, 0, imageWidth(), imageHeight()),
+                                                       PixelFormat32bppARGB));
+    if (!result || result->GetLastStatus() != Ok) return {};
+    Graphics graphics(result.get());
+    paintAnnotations(graphics);
+    return result;
+}
+
 inline HGLOBAL exportImage(bool whiteBackground = false) {
     if (!state.image) return nullptr;
+    auto flattened = state.annotations.empty() ? nullptr : flattenAnnotations();
+    if (!state.annotations.empty() && !flattened) return nullptr;
+    Bitmap *image = flattened ? flattened.get() : state.image.get();
     int w = imageWidth(), h = imageHeight();
     DWORD bytes = image_bounds::pixelBytes(w, h);
     HGLOBAL dib = GlobalAlloc(GHND, sizeof(BITMAPINFOHEADER) + size_t(bytes));
@@ -585,7 +898,7 @@ inline HGLOBAL exportImage(bool whiteBackground = false) {
     auto header = static_cast<BITMAPINFOHEADER *>(GlobalLock(dib));
     Rect area(0, 0, w, h);
     BitmapData source{};
-    if (!header || state.image->LockBits(&area, ImageLockModeRead, PixelFormat32bppARGB, &source) != Ok) {
+    if (!header || image->LockBits(&area, ImageLockModeRead, PixelFormat32bppARGB, &source) != Ok) {
         if (header) GlobalUnlock(dib);
         GlobalFree(dib);
         return nullptr;
@@ -605,12 +918,15 @@ inline HGLOBAL exportImage(bool whiteBackground = false) {
             }
         }
     }
-    state.image->UnlockBits(&source);
+    image->UnlockBits(&source);
     GlobalUnlock(dib);
     return dib;
 }
 
+inline void finishTextInput(bool commit);
+
 inline bool allowReplace() {
+    finishTextInput(true);
     return !state.dirty || MessageBoxW(state.window, L"当前图片还有未保存的编辑，继续吗？",
                                        L"SCREEN 图片工作台", MB_OKCANCEL | MB_ICONQUESTION) == IDOK;
 }
@@ -624,11 +940,17 @@ inline void hidePanel() {
 }
 
 inline void replace(std::unique_ptr<Bitmap> image) {
-    if (state.dragging && GetCapture() == state.window) ReleaseCapture();
+    finishTextInput(false);
+    if ((state.dragging || state.draggingText || state.panning) && GetCapture() == state.window) ReleaseCapture();
     state.dragging = false;
     clearGestureRaster();
     state.preview.reset();
     state.image = std::move(image);
+    state.zoom = 0;
+    state.viewOffset = {};
+    state.zoomWheelDelta = 0;
+    state.zoomHot = state.zoomPressed = false;
+    state.annotations.clear();
     state.undo.clear();
     state.redo.clear();
     state.historyBytes = 0;
@@ -701,62 +1023,124 @@ inline void save() {
     if (image) GlobalFree(image);
 }
 
-inline INT_PTR CALLBACK textPrompt(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
-    if (msg == WM_INITDIALOG) {
-        SetWindowLongPtrW(wnd, DWLP_USER, value);
-        SendDlgItemMessageW(wnd, 401, EM_LIMITTEXT, 1000, 0);
-        return TRUE;
-    }
-    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT) {
-        auto dc = reinterpret_cast<HDC>(key);
-        SetTextColor(dc, theme::white);
-        COLORREF bg = msg == WM_CTLCOLOREDIT ? theme::surface : theme::black;
-        SetBkColor(dc, bg);
-        SetDCBrushColor(dc, bg);
-        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
-    }
-    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(key) == IDCANCEL)) {
-        EndDialog(wnd, IDCANCEL);
-        return TRUE;
-    }
-    if (msg == WM_COMMAND && LOWORD(key) == IDOK) {
-        wchar_t buffer[1001]{};
-        GetDlgItemTextW(wnd, 401, buffer, ARRAYSIZE(buffer));
-        *reinterpret_cast<std::wstring *>(GetWindowLongPtrW(wnd, DWLP_USER)) = buffer;
-        EndDialog(wnd, IDOK);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-inline void applyText(POINT p, const std::wstring &text) {
+inline void applyText(POINT p, const std::wstring &text, Color ink, size_t index = noTextAnnotation) {
     if (text.empty()) return;
-    FontFamily family(L"Microsoft YaHei UI");
-    GraphicsPath path;
-    float size = std::clamp(float(imageHeight()) / 22, 18.0f, 56.0f);
-    path.AddString(text.c_str(), -1, &family, FontStyleRegular, size, PointF(float(p.x), float(p.y)),
-                   StringFormat::GenericTypographic());
-    Pen outline(annotationContrast(), 2.5f);
-    outline.SetLineJoin(LineJoinRound);
-    RectF bounds;
-    if (path.GetBounds(&bounds, nullptr, &outline) != Ok || bounds.IsEmptyArea()) return;
-    int left = int(std::floor(bounds.X)) - 2, top = int(std::floor(bounds.Y)) - 2;
-    Rect affected(left, top, int(std::ceil(bounds.GetRight())) - left + 2,
-                  int(std::ceil(bounds.GetBottom())) - top + 2);
-    if (!recordEdit(affected)) return;
-    Graphics graphics(state.image.get());
-    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-    SolidBrush ink(annotationColor());
-    graphics.DrawPath(&outline, &path);
-    graphics.FillPath(&ink, &path);
+    FontFamily family(annotationFontFamily);
+    if (index != noTextAnnotation) {
+        const auto &existing = state.annotations[index];
+        if (*existing.content == text && existing.ink.GetValue() == ink.GetValue() &&
+            existing.position.x == p.x && existing.position.y == p.y) return;
+    }
+    TextAnnotation annotation;
+    try {
+        annotation.glyphs = std::make_shared<GraphicsPath>();
+        if (annotation.glyphs->AddString(text.c_str(), -1, &family, FontStyleRegular, annotationFontSize, PointF(),
+                                         StringFormat::GenericTypographic()) != Ok ||
+            annotation.glyphs->GetBounds(&annotation.bounds) != Ok || annotation.bounds.IsEmptyArea()) return;
+        annotation.content = std::make_shared<const std::wstring>(text);
+        annotation.position = p;
+        annotation.ink = ink;
+        if (index == noTextAnnotation) state.annotations.push_back(std::move(annotation));
+    } catch (...) {
+        return;
+    }
+    if (index == noTextAnnotation) {
+        if (!recordEdit({}, state.annotations.size() - 1)) {
+            state.annotations.pop_back();
+            return;
+        }
+        state.undo.back().text = {};
+    } else {
+        if (!recordEdit({}, index)) return;
+        state.annotations[index] = std::move(annotation);
+    }
     invalidateEdit();
 }
 
-inline void insertText(POINT p) {
-    std::wstring text;
-    if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(202), state.window, textPrompt,
-                        reinterpret_cast<LPARAM>(&text)) == IDOK)
-        applyText(p, text);
+inline void applyText(POINT p, const std::wstring &text) {
+    applyText(p, text, annotationColor());
+}
+
+inline void finishTextInput(bool commit) {
+    HWND input = state.textInput;
+    if (!input) return;
+    wchar_t text[1001]{};
+    if (commit) GetWindowTextW(input, text, ARRAYSIZE(text));
+    state.textInput = nullptr;
+    state.draggingText = false;
+    state.textDragPreview = false;
+    if (GetCapture() == state.window) ReleaseCapture();
+    DestroyWindow(input);
+    if (state.textFont) DeleteObject(state.textFont);
+    state.textFont = nullptr;
+    state.textFontHeight = 0;
+    resetTextBackdrop();
+    InvalidateRect(state.window, &state.textBox, FALSE);
+    state.textBox = {};
+    size_t editing = state.editingText;
+    state.editingText = noTextAnnotation;
+    if (editing != noTextAnnotation) InvalidateRect(state.window, &state.view, FALSE);
+    if (commit && state.image) applyText(state.textAnchor, text, state.draftInk, editing);
+}
+
+inline LRESULT CALLBACK textInputProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM value,
+                                            UINT_PTR, DWORD_PTR) {
+    if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP || msg == WM_KEYDOWN || msg == WM_KEYUP) && isAltKey(key))
+        return SendMessageW(state.window, msg, key, value);
+    if (msg == WM_MOUSEWHEEL) {
+        POINT cursor{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+        RECT input{};
+        GetWindowRect(wnd, &input);
+        if (!PtInRect(&input, cursor)) return SendMessageW(state.window, msg, key, value);
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+        MapWindowPoints(wnd, state.window, &p, 1);
+        if (panModifierHeld()) return SendMessageW(state.window, WM_LBUTTONDOWN, key, MAKELPARAM(p.x, p.y));
+        SetFocus(wnd);
+        beginTextDrag(p, state.textAnchor);
+        return 0;
+    }
+    if (msg == WM_SETTEXT) {
+        auto result = DefSubclassProc(wnd, msg, key, value);
+        layoutTextInput();
+        return result;
+    }
+    if (msg == WM_KEYDOWN && (key == VK_ESCAPE || (key == VK_RETURN && GetKeyState(VK_CONTROL) < 0))) {
+        finishTextInput(key == VK_RETURN);
+        SetFocus(state.window);
+        return 0;
+    }
+    return DefSubclassProc(wnd, msg, key, value);
+}
+
+inline void insertText(POINT p, size_t editing = noTextAnnotation) {
+    if (state.textInput) {
+        SetFocus(state.textInput);
+        return;
+    }
+    state.textInput = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                     0, 0, 0, 0, state.window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!state.textInput) return;
+    if (!SetWindowSubclass(state.textInput, textInputProcedure, 1, 0)) {
+        finishTextInput(false);
+        return;
+    }
+    state.textAnchor = p;
+    state.editingText = editing;
+    state.draftInk = editing == noTextAnnotation ? annotationColor() : state.annotations[editing].ink;
+    SendMessageW(state.textInput, EM_SETLIMITTEXT, 1000, 0);
+    SendMessageW(state.textInput, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    if (editing != noTextAnnotation) {
+        SetWindowTextW(state.textInput, state.annotations[editing].content->c_str());
+        const auto length = state.annotations[editing].content->size();
+        SendMessageW(state.textInput, EM_SETSEL, length, LPARAM(length));
+        InvalidateRect(state.window, &state.view, FALSE);
+    }
+    layoutTextInput();
+    ShowWindow(state.textInput, SW_SHOW);
+    SetFocus(state.textInput);
+    InvalidateRect(state.window, &state.textBox, FALSE);
 }
 
 inline void startOCR(bool extract, bool english) {
@@ -796,6 +1180,11 @@ inline void selectColor(size_t index) {
     if (index >= ARRAYSIZE(palette)) return;
     state.colorIndex = index;
     InvalidateRect(state.window, &state.buttons[ColorPicker], FALSE);
+    if (state.textInput) {
+        state.draftInk = annotationColor();
+        InvalidateRect(state.window, &state.textBox, FALSE);
+        InvalidateRect(state.textInput, nullptr, TRUE);
+    }
 }
 
 inline int swatchAt(POINT p) {
@@ -965,9 +1354,11 @@ inline bool enabled(Tool tool) {
 }
 
 inline void activate(Tool tool) {
+    if (tool != Text && tool != ColorPicker && tool < MinimizeWindow) finishTextInput(true);
     if (!enabled(tool)) return;
     if (drawingTool(tool)) {
         state.tool = tool;
+        if (tool == Text) insertText({imageWidth() / 3, imageHeight() / 3});
         InvalidateRect(state.window, nullptr, FALSE);
         return;
     }
@@ -1003,12 +1394,104 @@ inline void activate(Tool tool) {
 
 inline bool handleHistoryShortcut(const MSG &message) {
     if (message.message != WM_KEYDOWN || !state.window ||
+        message.hwnd == state.textInput ||
         (message.hwnd != state.window && !IsChild(state.window, message.hwnd)) ||
         GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0) return false;
     if (message.wParam == 'Z') activate(GetKeyState(VK_SHIFT) < 0 ? Redo : Undo);
     else if (message.wParam == 'Y') activate(Redo);
     else return false;
     return true;
+}
+
+inline void paintCanvasImage(Graphics &graphics, POINT offset = {}) {
+    RECT r = state.view, visible{};
+    const RECT viewport = canvasViewport();
+    if (!IntersectRect(&visible, &r, &viewport)) return;
+    OffsetRect(&r, offset.x, offset.y);
+    OffsetRect(&visible, offset.x, offset.y);
+    RECT clip = state.canvas;
+    OffsetRect(&clip, offset.x, offset.y);
+    const auto canvasState = graphics.Save();
+    graphics.SetClip(Rect(int(clip.left), int(clip.top), clip.right - clip.left, clip.bottom - clip.top));
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int visibleWidth = visible.right - visible.left, visibleHeight = visible.bottom - visible.top;
+    const bool gesturePreview = state.dragging && updateGestureRaster();
+    if (!state.preview) {
+        // Cache only the visible area, even if the zoomed image is much larger than the window.
+        state.preview = std::make_unique<Bitmap>(visibleWidth, visibleHeight, PixelFormat32bppARGB);
+        Graphics scaled(state.preview.get());
+        auto &image = gesturePreview ? *state.gestureRaster : *state.image;
+        if (EqualRect(&r, &visible)) {
+            capture_cards::drawScaledImage(scaled, image, {0, 0, w, h});
+        } else {
+            const float sx = float(imageWidth()) / w, sy = float(imageHeight()) / h;
+            scaled.SetInterpolationMode(state.panning ? InterpolationModeBilinear : InterpolationModeHighQualityBicubic);
+            scaled.SetPixelOffsetMode(PixelOffsetModeHalf);
+            ImageAttributes edges;
+            edges.SetWrapMode(WrapModeTileFlipXY);
+            scaled.DrawImage(&image, RectF(0, 0, float(visibleWidth), float(visibleHeight)),
+                             (visible.left - r.left) * sx, (visible.top - r.top) * sy,
+                             visibleWidth * sx, visibleHeight * sy, UnitPixel, &edges);
+        }
+    }
+    graphics.DrawImage(state.preview.get(), int(visible.left), int(visible.top), visibleWidth, visibleHeight);
+    if ((state.dragging && !gesturePreview) || !state.annotations.empty()) {
+        auto saved = graphics.Save();
+        graphics.SetClip(Rect(int(visible.left), int(visible.top), visibleWidth, visibleHeight), CombineModeIntersect);
+        graphics.TranslateTransform(float(r.left), float(r.top));
+        graphics.ScaleTransform(float(w) / imageWidth(), float(h) / imageHeight());
+        if (state.dragging && !gesturePreview) drawGesture(graphics);
+        paintAnnotations(graphics, true);
+        graphics.Restore(saved);
+    }
+    graphics.Restore(canvasState);
+}
+
+inline HBRUSH textBackdropBrush(HDC dc) {
+    if (state.textBackdrop) return state.textBackdrop;
+    RECT area{};
+    GetClientRect(state.textInput, &area);
+    HDC layer = CreateCompatibleDC(dc);
+    if (!layer) return nullptr;
+    HBITMAP backdropBitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
+    auto previous = backdropBitmap ? SelectObject(layer, backdropBitmap) : nullptr;
+    if (previous) {
+        fill(layer, area, 30);
+        {
+            Graphics graphics(layer);
+            graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+            graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+            paintCanvasImage(graphics, {-state.textBox.left - textBoxInset,
+                                        -state.textBox.top - textBoxVerticalInset});
+        }
+        SelectObject(layer, previous);
+        state.textBackdrop = CreatePatternBrush(backdropBitmap);
+    }
+    if (backdropBitmap) DeleteObject(backdropBitmap);
+    DeleteDC(layer);
+    return state.textBackdrop;
+}
+
+inline void paintTextDragPreview(Graphics &graphics) {
+    wchar_t text[1001]{};
+    int length = GetWindowTextW(state.textInput, text, ARRAYSIZE(text));
+    if (!length) return;
+    auto firstLine = SendMessageW(state.textInput, EM_GETFIRSTVISIBLELINE, 0, 0);
+    int offset = std::clamp(int(SendMessageW(state.textInput, EM_LINEINDEX, WPARAM(firstLine), 0)), 0, length);
+    RECT area = state.textBox;
+    InflateRect(&area, -textBoxInset, -textBoxVerticalInset);
+    HDC dc = graphics.GetHDC();
+    if (!dc) return;
+    int saved = SaveDC(dc);
+    if (saved) {
+        if (state.textFont) SelectObject(dc, state.textFont);
+        SetTextColor(dc, RGB(state.draftInk.GetR(), state.draftInk.GetG(), state.draftInk.GetB()));
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, text + offset, length - offset, &area,
+                  DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK | DT_EDITCONTROL);
+        RestoreDC(dc, saved);
+    }
+    graphics.ReleaseHDC(dc);
 }
 
 inline void paint(HDC dc, RECT client) {
@@ -1023,6 +1506,7 @@ inline void paint(HDC dc, RECT client) {
     graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
     graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     Pen divider(Color(63, 63, 63));
+    const Tool shownTool = state.panning || panModifierHeld() ? Pan : state.tool;
     for (auto group : toolGroups) {
         const RECT first = state.buttons[group.first], last = state.buttons[group.last];
         SolidBrush rail(Color(37, 37, 37));
@@ -1036,7 +1520,7 @@ inline void paint(HDC dc, RECT client) {
     for (int i = Screenshot; i < ToolCount; ++i) {
         auto tool = static_cast<Tool>(i);
         RECT r = state.buttons[i];
-        bool active = (state.image && drawingTool(tool) && state.tool == tool) ||
+        bool active = (state.image && drawingTool(tool) && shownTool == tool) ||
                       (state.picker != Picker::None && tool == pickerTool(state.picker));
         bool usable = enabled(tool);
         bool filled = usable && (active || tool == Done);
@@ -1063,45 +1547,66 @@ inline void paint(HDC dc, RECT client) {
         }
     }
     if (state.image && !IsRectEmpty(&state.view)) {
-        RECT r = state.view;
-        int w = r.right - r.left, h = r.bottom - r.top;
-        SolidBrush shadow(Color(110, 0, 0, 0));
-        graphics.FillRectangle(&shadow, int(r.left - 3), int(r.top + 3), w + 6, h + 3);
-        const bool gesturePreview = state.dragging && updateGestureRaster();
-        if (!state.preview) {
-            state.preview = std::make_unique<Bitmap>(w, h, PixelFormat32bppARGB);
-            Graphics scaled(state.preview.get());
-            capture_cards::drawScaledImage(scaled, gesturePreview ? *state.gestureRaster : *state.image, {0, 0, w, h});
-        }
-        graphics.DrawImage(state.preview.get(), int(r.left), int(r.top), w, h);
-        if (state.dragging && !gesturePreview) {
-            auto saved = graphics.Save();
-            graphics.SetClip(Rect(int(r.left), int(r.top), w, h));
-            graphics.TranslateTransform(float(r.left), float(r.top));
-            graphics.ScaleTransform(float(w) / imageWidth(), float(h) / imageHeight());
-            drawGesture(graphics);
-            graphics.Restore(saved);
-        }
+        paintCanvasImage(graphics);
+        const auto zoom = state.zoomButton;
+        const bool active = state.zoomHot || state.zoomPressed;
+        SolidBrush rail(state.zoomPressed ? Color(207, 207, 207) :
+                        active ? Color(76, 76, 76) : Color(37, 37, 37));
+        roundedToolbarRect(graphics, rail, float(zoom.left), float(zoom.top),
+                           float(zoom.right - zoom.left), float(zoom.bottom - zoom.top));
+        const auto footerTextState = graphics.Save();
+        graphics.SetPixelOffsetMode(PixelOffsetModeDefault);
+        graphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        constexpr float footerFontSize = 13;
+        const float footerTop = float(zoom.top), footerTextHeight = float(zoom.bottom - zoom.top);
+        const auto ratio = std::to_wstring(std::max(1L, std::lround(state.viewScale * 100))) + L"%";
+        label(graphics, ratio.c_str(), {float(zoom.left), footerTop, float(zoom.right - zoom.left), footerTextHeight},
+              footerFontSize, state.zoomPressed ? Color(22, 22, 22) : Color(235, 235, 235), StringAlignmentCenter);
         auto info = std::to_wstring(imageWidth()) + L" × " + std::to_wstring(imageHeight()) + L" px";
-        label(graphics, info.c_str(), {15, float(client.bottom - footerHeight), 150, footerHeight},
-              12, Color(170, 170, 170));
-        label(graphics, labels[state.tool],
-              {float(state.canvas.right - 130), float(client.bottom - footerHeight), 130, footerHeight},
-              12, Color(170, 170, 170), true);
+        label(graphics, info.c_str(), {float(zoom.right + footerInset), footerTop, 150, footerTextHeight},
+              footerFontSize, Color(170, 170, 170));
+        const float footerRight = float(client.right - footerInset);
+        label(graphics, labels[shownTool], {footerRight - 130, footerTop, 130, footerTextHeight},
+              footerFontSize, Color(170, 170, 170), StringAlignmentFar);
+        graphics.Restore(footerTextState);
     } else {
         label(graphics, L"截取屏幕或导入图片开始编辑",
               {float(state.canvas.left), float(state.canvas.top), float(state.canvas.right - state.canvas.left),
-               float(state.canvas.bottom - state.canvas.top)}, 17, Color(195, 195, 195), true);
+               float(state.canvas.bottom - state.canvas.top)}, 17, Color(195, 195, 195), StringAlignmentCenter);
+    }
+    if (state.textInput) {
+        const auto r = state.textBox;
+        const float x = float(r.left) + 2, y = float(r.top) + 2;
+        const float w = float(r.right - r.left) - 4, h = float(r.bottom - r.top) - 4;
+        constexpr float diameter = 16;
+        GraphicsPath frame;
+        frame.AddArc(x, y, diameter, diameter, 180, 90);
+        frame.AddArc(x + w - diameter, y, diameter, diameter, 270, 90);
+        frame.AddArc(x + w - diameter, y + h - diameter, diameter, diameter, 0, 90);
+        frame.AddArc(x, y + h - diameter, diameter, diameter, 90, 90);
+        frame.CloseFigure();
+        const auto saved = graphics.Save();
+        graphics.SetSmoothingMode(SmoothingModeHighQuality);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        Pen accent(state.draftInk, 3.0f);
+        graphics.DrawPath(&accent, &frame);
+        graphics.Restore(saved);
+        if (state.textDragPreview) paintTextDragPreview(graphics);
     }
     if (state.panelVisible) {
         auto r = state.panel;
-        SolidBrush dark(Color(23, 23, 23));
+        Color surface;
+        surface.SetFromCOLORREF(translation_panel::background);
+        SolidBrush dark(surface);
         graphics.FillRectangle(&dark, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top));
         graphics.DrawLine(&divider, int(r.left), int(r.top), int(r.left), int(r.bottom));
-        label(graphics, state.outputTitle.c_str(), {float(r.left + 14), float(r.top), 250, 48},
+        label(graphics, state.outputTitle.c_str(),
+              {float(r.left + translation_panel::panelPadding), float(r.top), 250, translation_panel::panelHeaderHeight},
               15, Color(240, 240, 240));
         RECT close = state.panelClose;
-        label(graphics, L"×", {float(close.left), float(close.top), 30, 30}, 20, Color(220, 220, 220), true);
+        label(graphics, L"×", {float(close.left), float(close.top), 30, 30},
+              20, Color(220, 220, 220), StringAlignmentCenter);
+        state.outputScroll.paint(graphics);
     }
 }
 
@@ -1261,7 +1766,35 @@ inline LRESULT windowHitTest(HWND wnd, POINT screen) {
 
 inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM value) {
     POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
+    if (handlePanModifier(message, key)) return 0;
+    if ((message == WM_MOUSEMOVE || message == WM_LBUTTONUP) && state.dragging && panModifierHeld()) {
+        state.dragging = false;
+        clearGestureRaster();
+        InvalidateRect(wnd, &state.canvas, FALSE);
+        if (canPan()) beginCanvasPan(state.lastPanPoint);
+        else {
+            ReleaseCapture();
+            return 0;
+        }
+    }
     switch (message) {
+    case WM_ACTIVATE:
+        if (LOWORD(key) == WA_INACTIVE && (state.panAltDown || state.rawAltKeys)) {
+            state.panAltDown = false;
+            state.rawAltKeys = 0;
+            InvalidateRect(wnd, nullptr, FALSE);
+        }
+        break;
+    case WM_INPUT:
+        if (GET_RAWINPUT_CODE_WPARAM(key) == RIM_INPUT && GetForegroundWindow() == wnd) {
+            RAWINPUT input{};
+            UINT size = sizeof(input);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(value), RID_INPUT, &input, &size,
+                                sizeof(RAWINPUTHEADER)) != UINT(-1) && input.header.dwType == RIM_TYPEKEYBOARD)
+                handleRawPanModifier(input.data.keyboard);
+        }
+        // Foreground raw input still requires the default window procedure for cleanup.
+        break;
     case WM_NCPAINT: return 0;
     case WM_NCACTIVATE: return TRUE;
     case WM_NCCALCSIZE:
@@ -1321,9 +1854,22 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         EndPaint(wnd, &ps);
         return 0;
     }
+    case WM_COMMAND:
+        if (HIWORD(key) == EN_CHANGE && state.textInput && reinterpret_cast<HWND>(value) == state.textInput)
+            layoutTextInput();
+        return 0;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
         HDC dc = reinterpret_cast<HDC>(key);
+        if (state.textInput && reinterpret_cast<HWND>(value) == state.textInput) {
+            if (auto backdrop = textBackdropBrush(dc)) {
+                auto ink = state.draftInk;
+                SetTextColor(dc, RGB(ink.GetR(), ink.GetG(), ink.GetB()));
+                SetBkMode(dc, TRANSPARENT);
+                SetBrushOrgEx(dc, 0, 0, nullptr);
+                return reinterpret_cast<LRESULT>(backdrop);
+            }
+        }
         SetTextColor(dc, theme::body);
         SetBkColor(dc, theme::surface);
         SetDCBrushColor(dc, theme::surface);
@@ -1340,26 +1886,77 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         ScreenToClient(wnd, &cursor);
         int i = hitTool(cursor);
         LPCWSTR style = IDC_ARROW;
-        if ((i >= 0 && enabled(static_cast<Tool>(i))) || (state.panelVisible && PtInRect(&state.panelClose, cursor)))
+        if (state.panning || ((state.tool == Pan || panModifierHeld()) && canPan() && PtInRect(&state.canvas, cursor)))
+            style = IDC_SIZEALL;
+        else if ((i >= 0 && enabled(static_cast<Tool>(i))) || (state.panelVisible && PtInRect(&state.panelClose, cursor)) ||
+            (canZoom() && PtInRect(&state.zoomButton, cursor)))
             style = IDC_HAND;
-        else if (PtInRect(&state.view, cursor))
+        else if (state.draggingText ||
+                 (state.textInput && reinterpret_cast<HWND>(key) == wnd && PtInRect(&state.textBox, cursor)) ||
+                 (!state.textInput && textAnnotationAt(cursor) != noTextAnnotation))
+            style = IDC_SIZEALL;
+        else if (hitsCanvasImage(cursor))
             style = state.tool == Text ? IDC_IBEAM : IDC_CROSS;
         SetCursor(LoadCursorW(nullptr, style));
         return TRUE;
     }
+    case WM_MOUSEWHEEL: {
+        const LPARAM screenCoordinates = value;
+        ScreenToClient(wnd, &p);
+        if (state.panelVisible && PtInRect(&state.panel, p))
+            return SendMessageW(state.output, WM_MOUSEWHEEL, key, screenCoordinates);
+        if (!canZoom() || !PtInRect(&state.canvas, p)) break;
+        state.zoomWheelDelta += GET_WHEEL_DELTA_WPARAM(key);
+        const int steps = state.zoomWheelDelta / WHEEL_DELTA;
+        state.zoomWheelDelta %= WHEEL_DELTA;
+        if (steps) {
+            const double scale = std::clamp(state.viewScale * std::pow(1.2, steps), 0.01, 4.0);
+            if (scale != state.viewScale) setZoom(scale, &p);
+        }
+        return 0;
+    }
     case WM_MOUSEMOVE:
-        if (state.resizeEdge) {
+        if (state.panning) {
+            moveCanvasPan(p);
+            return 0;
+        }
+        if (state.outputScroll.drag(p.y)) return 0;
+        if (state.draggingText) {
+            if (!state.textDragMoved &&
+                std::max(std::abs(p.x - state.textPress.x), std::abs(p.y - state.textPress.y)) < 3) return 0;
+            state.textDragMoved = true;
+            state.textAnchor = imagePoint({p.x - state.textDragOffset.x, p.y - state.textDragOffset.y});
+            if (state.movingText != noTextAnnotation) InvalidateRect(wnd, &state.view, FALSE);
+            else if (state.textInput) {
+                if (!state.textDragPreview) {
+                    state.textDragPreview = true;
+                    ShowWindow(state.textInput, SW_HIDE);
+                    InvalidateRect(wnd, &state.textBox, FALSE);
+                }
+                placeTextBox(state.textBox.right - state.textBox.left, state.textBox.bottom - state.textBox.top);
+            }
+        } else if (state.resizeEdge) {
             POINT cursor{};
             if (GetCursorPos(&cursor)) resizeWindow(wnd, cursor);
             return 0;
         } else if (state.dragging) {
+            state.lastPanPoint = p;
             POINT next = imagePoint(p);
             if (state.tool == Mosaic) addMosaic(state.current, next);
             if (state.tool == Freehand) extendBrush(next);
             state.current = next;
             InvalidateRect(wnd, &state.view, FALSE);
         } else {
+            const bool zoomHot = canZoom() && PtInRect(&state.zoomButton, p);
             int i = hitTool(p);
+            if (state.zoomHot != zoomHot || i != state.hovered) {
+                TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
+                TrackMouseEvent(&event);
+            }
+            if (state.zoomHot != zoomHot) {
+                state.zoomHot = zoomHot;
+                InvalidateRect(wnd, &state.zoomButton, FALSE);
+            }
             if (i != state.hovered) {
                 state.hovered = i;
                 RECT top{};
@@ -1367,19 +1964,41 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
                 top.bottom = state.toolbarBottom;
                 InvalidateRect(wnd, &top, FALSE);
             }
-            TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
-            TrackMouseEvent(&event);
         }
         return 0;
     case WM_MOUSELEAVE:
+        if (state.zoomHot) {
+            state.zoomHot = false;
+            InvalidateRect(wnd, &state.zoomButton, FALSE);
+        }
         if (state.hovered >= 0) {
             state.hovered = -1;
             InvalidateRect(wnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONDOWN: {
+        if ((state.tool == Pan || panModifierHeld()) && PtInRect(&state.canvas, p)) {
+            if (canPan()) beginCanvasPan(p);
+            return 0;
+        }
+        if (state.panelVisible && state.outputScroll.press(wnd, p)) return 0;
+        if (canZoom() && PtInRect(&state.zoomButton, p)) {
+            state.zoomPressed = true;
+            SetCapture(wnd);
+            InvalidateRect(wnd, &state.zoomButton, FALSE);
+            return 0;
+        }
+        if (state.textInput && PtInRect(&state.textBox, p)) {
+            beginTextDrag(p, state.textAnchor);
+            return 0;
+        }
         SetFocus(wnd);
         int i = hitTool(p);
+        if (state.textInput && i < 0) {
+            finishTextInput(true);
+            if (state.panelVisible && PtInRect(&state.panelClose, p)) hidePanel();
+            if (textAnnotationAt(p) == noTextAnnotation) return 0;
+        }
         if (i >= 0) {
             if (enabled(static_cast<Tool>(i))) {
                 state.pressed = i;
@@ -1388,11 +2007,16 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
             }
         }
         else if (state.panelVisible && PtInRect(&state.panelClose, p)) hidePanel();
-        else if (state.image && PtInRect(&state.view, p)) {
+        else if (state.image && hitsCanvasImage(p)) {
             POINT image = imagePoint(p);
-            if (state.tool == Text) insertText(image);
+            if (state.tool == Text) {
+                state.movingText = textAnnotationAt(p);
+                if (state.movingText == noTextAnnotation) insertText(image);
+                else beginTextDrag(p, state.annotations[state.movingText].position);
+            }
             else {
                 state.anchor = state.current = image;
+                state.lastPanPoint = p;
                 state.cells.clear();
                 state.cellIds.clear();
                 state.brushPath.clear();
@@ -1406,6 +2030,59 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         return 0;
     }
     case WM_LBUTTONUP:
+        if (state.panning) {
+            moveCanvasPan(p);
+            endCanvasPan();
+            ReleaseCapture();
+            restoreTextControlAfterDrag();
+            if (state.textInput) SetFocus(state.textInput);
+            return 0;
+        }
+        if (state.outputScroll.grabOffset >= 0) {
+            ReleaseCapture();
+            return 0;
+        }
+        if (state.zoomPressed) {
+            state.zoomPressed = false;
+            ReleaseCapture();
+            if (PtInRect(&state.zoomButton, p)) {
+                state.zoomWheelDelta = 0;
+                setZoom(1.0);
+            } else {
+                InvalidateRect(wnd, &state.zoomButton, FALSE);
+            }
+            return 0;
+        }
+        if (state.draggingText) {
+            size_t reopen = noTextAnnotation;
+            if (state.movingText != noTextAnnotation) {
+                auto index = state.movingText;
+                auto &text = state.annotations[index];
+                if (!state.textDragMoved) reopen = index;
+                else if ((text.position.x != state.textAnchor.x || text.position.y != state.textAnchor.y) &&
+                    recordEdit({}, index)) text.position = state.textAnchor;
+                state.movingText = noTextAnnotation;
+                invalidateEdit();
+            }
+            state.draggingText = false;
+            ReleaseCapture();
+            restoreTextControlAfterDrag();
+            if (reopen != noTextAnnotation) insertText(state.annotations[reopen].position, reopen);
+            else if (state.textInput) {
+                SetFocus(state.textInput);
+                if (!state.textDragMoved) {
+                    MapWindowPoints(wnd, state.textInput, &p, 1);
+                    RECT input{};
+                    GetClientRect(state.textInput, &input);
+                    if (PtInRect(&input, p)) {
+                        const int caret = LOWORD(SendMessageW(state.textInput, EM_CHARFROMPOS, 0,
+                                                              MAKELPARAM(p.x, p.y)));
+                        SendMessageW(state.textInput, EM_SETSEL, caret, caret);
+                    }
+                }
+            }
+            return 0;
+        }
         if (state.resizeEdge) {
             state.resizeEdge = 0;
             ReleaseCapture();
@@ -1438,6 +2115,18 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         }
         return 0;
     case WM_CAPTURECHANGED:
+        endCanvasPan();
+        state.outputScroll.grabOffset = -1;
+        if (state.zoomPressed) {
+            state.zoomPressed = false;
+            InvalidateRect(wnd, &state.zoomButton, FALSE);
+        }
+        if (state.movingText != noTextAnnotation) {
+            state.movingText = noTextAnnotation;
+            InvalidateRect(wnd, &state.view, FALSE);
+        }
+        state.draggingText = false;
+        restoreTextControlAfterDrag();
         state.resizeEdge = 0;
         if (state.pressed >= 0) {
             InvalidateRect(wnd, &state.buttons[state.pressed], FALSE);
@@ -1450,12 +2139,14 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         }
         return 0;
     case WM_KEYDOWN:
-        if (key == VK_ESCAPE && state.resizeEdge) {
+        if (key == VK_ESCAPE && state.panning) ReleaseCapture();
+        else if (key == VK_ESCAPE && state.textInput) finishTextInput(false);
+        else if (key == VK_ESCAPE && state.resizeEdge) {
             RECT r = state.resizeBounds;
             SetWindowPos(wnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             ReleaseCapture();
-        } else if (key == VK_ESCAPE && (state.dragging || state.pressed >= 0)) ReleaseCapture();
+        } else if (key == VK_ESCAPE && (state.dragging || state.draggingText || state.pressed >= 0)) ReleaseCapture();
         else if (key == VK_ESCAPE && state.panelVisible) hidePanel();
         else if (key == 'S' && GetKeyState(VK_CONTROL) < 0) activate(Save);
         else if (key == 'O' && GetKeyState(VK_CONTROL) < 0) activate(Import);
@@ -1517,13 +2208,14 @@ inline bool create(HINSTANCE app, Hooks hooks) {
                                    area.top + (area.bottom - area.top - h) / 2,
                                    w, h, nullptr, nullptr, app, nullptr);
     if (!state.window) return false;
+    state.rawKeyboardRegistered = setRawKeyboardTarget(state.window);
     const DWMNCRENDERINGPOLICY noSystemFrame = DWMNCRP_DISABLED;
     DwmSetWindowAttribute(state.window, DWMWA_NCRENDERING_POLICY, &noSystemFrame, sizeof(noSystemFrame));
     state.shadow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                                   L"STATIC", nullptr, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, app, nullptr);
-    state.output = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
-                                   0, 0, 0, 0, state.window, nullptr, app, nullptr);
-    if (!state.output) return false;
+    state.outputFont = translation_panel::createBodyFont();
+    state.output = translation_panel::createBody(state.window, app, state.outputFont);
+    if (!state.output || !state.outputScroll.attach(state.output, state.outputFont, &state.panel)) return false;
     WNDCLASSW pickerClass{};
     pickerClass.hInstance = app;
     pickerClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -1534,8 +2226,6 @@ inline bool create(HINSTANCE app, Hooks hooks) {
                                           L"SCREEN 选项", WS_POPUP, 0, 0, 0, 0,
                                           state.window, nullptr, app, nullptr);
     if (!state.pickerWindow) return false;
-    SendMessageW(state.output, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), FALSE);
-    SendMessageW(state.output, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
     state.logo = static_cast<HICON>(LoadImageW(app, MAKEINTRESOURCEW(100), IMAGE_ICON, 24, 24, LR_SHARED));
     state.tooltip = CreateWindowExW(WS_EX_TOOLWINDOW, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
                                     0, 0, 0, 0, state.window, nullptr, app, nullptr);
@@ -1555,6 +2245,15 @@ inline bool create(HINSTANCE app, Hooks hooks) {
 }
 
 inline void shutdown() {
+    if (state.rawKeyboardRegistered) {
+        setRawKeyboardTarget(nullptr);
+        state.rawKeyboardRegistered = false;
+    }
+    state.rawAltKeys = 0;
+    finishTextInput(false);
+    state.annotations.clear();
+    state.undo.clear();
+    state.redo.clear();
     closePicker(false);
     if (state.cancel.h) SetEvent(state.cancel.h);
     if (state.worker.joinable()) state.worker.join();
@@ -1563,6 +2262,8 @@ inline void shutdown() {
     state.image.reset();
     state.preview.reset();
     if (state.window) DestroyWindow(state.window);
+    if (state.outputFont) DeleteObject(state.outputFont);
+    state.outputFont = nullptr;
     if (state.shadow) DestroyWindow(state.shadow);
     state.window = nullptr;
     state.shadow = nullptr;

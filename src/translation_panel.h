@@ -22,49 +22,161 @@ void setMode(bool extract) {
 }
 std::wstring text;
 int measuredWidth, measuredHeight;
-constexpr int gutterWidth=16;
-int lineHeight=1, grabOffset=-1, wheelRemainder=0;
-WNDPROC nativeEdit;
+constexpr int panelPadding = 12;
+constexpr int panelHeaderHeight = 45;
+constexpr int bodyFontSize = 16;
+constexpr int gutterWidth = 14;
 
-RECT gutter(HWND wnd){
-    RECT r{};GetClientRect(wnd,&r);
-    return {r.right-8-gutterWidth,45,r.right-8,r.bottom-11};
+inline HFONT createBodyFont(){
+    return CreateFontW(-bodyFontSize,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
 }
+
+inline HWND createBody(HWND parent,HINSTANCE app,HFONT bodyFont){
+    static HMODULE richEdit=LoadLibraryW(L"Msftedit.dll");
+    if(!richEdit || !bodyFont)return nullptr;
+    HWND edit=CreateWindowW(MSFTEDIT_CLASS,L"",WS_CHILD|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,
+                            0,0,0,0,parent,nullptr,app,nullptr);
+    if(!edit)return nullptr;
+    SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(bodyFont),FALSE);
+    SendMessageW(edit,EM_SETBKGNDCOLOR,0,background);
+    SendMessageW(edit,EM_SETTARGETDEVICE,0,0);
+    CHARFORMAT2W style{};
+    style.cbSize=sizeof(style);
+    style.dwMask=CFM_COLOR;
+    style.crTextColor=bodyInk;
+    SendMessageW(edit,EM_SETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&style));
+    return edit;
+}
+
+inline RECT bodyBounds(RECT panel){
+    return {panel.left+panelPadding,panel.top+panelHeaderHeight,
+            panel.right-panelPadding-gutterWidth,panel.bottom-panelPadding};
+}
+
 struct ScrollThumb { RECT track, thumb; int maxLine; };
-ScrollThumb scrollThumb(HWND wnd){
-    RECT track=gutter(wnd),format{};
-    SendMessageW(content,EM_GETRECT,0,reinterpret_cast<LPARAM>(&format));
-    int lines=static_cast<int>(SendMessageW(content,EM_GETLINECOUNT,0,0));
-    int visible=std::max(1,int(format.bottom-format.top)/lineHeight);
-    int maxLine=std::max(0,lines-visible),height=int(track.bottom-track.top);
-    if(!maxLine || height<=1)return {track,{},0};
-    int length=std::clamp(MulDiv(height,visible,lines),std::min(22,height-1),height-1);
-    int first=std::clamp(int(SendMessageW(content,EM_GETFIRSTVISIBLELINE,0,0)),0,maxLine);
-    LONG top=track.top+MulDiv(first,height-length,maxLine);
-    return {track,{track.left+5,top,track.left+11,top+length},maxLine};
-}
-void scrollTo(const ScrollThumb &s,int line){
-    int first=int(SendMessageW(content,EM_GETFIRSTVISIBLELINE,0,0));
-    SendMessageW(content,EM_LINESCROLL,0,std::clamp(line,0,s.maxLine)-first);
-}
-LRESULT CALLBACK editProc(HWND edit,UINT msg,WPARAM wp,LPARAM lp){
-    if(msg==WM_MOUSEWHEEL){
-        UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);
-        wheelRemainder+=GET_WHEEL_DELTA_WPARAM(wp);
-        int steps=wheelRemainder/WHEEL_DELTA;wheelRemainder%=WHEEL_DELTA;
-        if(lines==WHEEL_PAGESCROLL){
-            for(int i=0;i<abs(steps);++i)SendMessageW(edit,WM_VSCROLL,steps>0?SB_PAGEUP:SB_PAGEDOWN,0);
-        }else if(steps)SendMessageW(edit,EM_LINESCROLL,0,-steps*int(lines));
-        return 0;
+
+struct TextScroll {
+    HWND body{};
+    int lineHeight{1}, grabOffset{-1}, wheelRemainder{};
+    const RECT *wheelRegion{};
+
+    RECT gutter() const {
+        RECT r{};
+        if(!body)return r;
+        GetWindowRect(body,&r);
+        MapWindowPoints(nullptr,GetParent(body),reinterpret_cast<POINT*>(&r),2);
+        return {r.right,r.top,r.right+gutterWidth,r.bottom};
     }
-    auto result=CallWindowProcW(nativeEdit,edit,msg,wp,lp);
-    switch(msg){
-    case WM_KEYDOWN:case WM_CHAR:case WM_VSCROLL:case EM_LINESCROLL:case EM_SCROLLCARET:
-    case WM_MOUSEMOVE:case WM_TIMER:case WM_SETTEXT:case WM_SIZE:{
-        HWND parent=GetParent(edit);RECT r=gutter(parent);InvalidateRect(parent,&r,FALSE);break;
-    }}
-    return result;
-}
+
+    ScrollThumb thumb() const {
+        RECT track=gutter(),format{};
+        if(!body)return {track,{},0};
+        SendMessageW(body,EM_GETRECT,0,reinterpret_cast<LPARAM>(&format));
+        const int lines=int(SendMessageW(body,EM_GETLINECOUNT,0,0));
+        const int visible=std::max(1,int(format.bottom-format.top)/lineHeight);
+        const int maxLine=std::max(0,lines-visible),height=int(track.bottom-track.top);
+        if(!maxLine || height<=1)return {track,{},0};
+        const int length=std::clamp(MulDiv(height,visible,lines),std::min(22,height-1),height-1);
+        const int first=std::clamp(int(SendMessageW(body,EM_GETFIRSTVISIBLELINE,0,0)),0,maxLine);
+        const LONG top=track.top+MulDiv(first,height-length,maxLine);
+        return {track,{track.left+5,top,track.left+11,top+length},maxLine};
+    }
+
+    void paint(Gdiplus::Graphics &graphics) const {
+        const auto scroll=thumb();
+        if(!scroll.maxLine)return;
+        const auto saved=graphics.Save();
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::SolidBrush ink(Gdiplus::Color(51,255,255,255));
+        Gdiplus::GraphicsPath pill;
+        const auto r=scroll.thumb;
+        const float diameter=float(r.right-r.left);
+        const float capHeight=std::min(diameter,float(r.bottom-r.top));
+        pill.AddArc(float(r.left),float(r.top),diameter,capHeight,180,180);
+        pill.AddArc(float(r.left),float(r.bottom)-capHeight,diameter,capHeight,0,180);
+        pill.CloseFigure();
+        graphics.FillPath(&ink,&pill);
+        graphics.Restore(saved);
+    }
+
+    bool press(HWND parent,POINT p){
+        const auto scroll=thumb();
+        if(!scroll.maxLine || !PtInRect(&scroll.track,p))return false;
+        if(p.y>=scroll.thumb.top && p.y<scroll.thumb.bottom){
+            grabOffset=p.y-scroll.thumb.top;
+            SetCapture(parent);
+        }else{
+            SendMessageW(body,WM_VSCROLL,p.y<scroll.thumb.top?SB_PAGEUP:SB_PAGEDOWN,0);
+        }
+        return true;
+    }
+
+    bool drag(int y) const {
+        if(grabOffset<0)return false;
+        const auto scroll=thumb();
+        const int travel=(scroll.track.bottom-scroll.track.top)-(scroll.thumb.bottom-scroll.thumb.top);
+        if(scroll.maxLine && travel>0){
+            const int first=int(SendMessageW(body,EM_GETFIRSTVISIBLELINE,0,0));
+            const int line=MulDiv(std::clamp(y-grabOffset-int(scroll.track.top),0,travel),scroll.maxLine,travel);
+            SendMessageW(body,EM_LINESCROLL,0,line-first);
+        }
+        return true;
+    }
+
+    bool attach(HWND edit,HFONT bodyFont,const RECT *region=nullptr){
+        body=edit;
+        wheelRegion=region;
+        HDC dc=GetDC(body);
+        TEXTMETRICW metrics{};
+        if(dc){
+            auto previous=SelectObject(dc,bodyFont);
+            GetTextMetricsW(dc,&metrics);
+            SelectObject(dc,previous);
+            ReleaseDC(body,dc);
+        }
+        lineHeight=std::max(1,int(metrics.tmHeight));
+        return SetWindowSubclass(body,editProc,1,reinterpret_cast<DWORD_PTR>(this))!=FALSE;
+    }
+
+    static LRESULT CALLBACK editProc(HWND edit,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data){
+        auto &self=*reinterpret_cast<TextScroll*>(data);
+        if(msg==WM_NCDESTROY){
+            self.body=nullptr;
+            self.grabOffset=-1;
+            RemoveWindowSubclass(edit,editProc,id);
+            return DefSubclassProc(edit,msg,wp,lp);
+        }
+        if(msg==WM_MOUSEWHEEL){
+            if(self.wheelRegion){
+                POINT cursor{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+                ScreenToClient(GetParent(edit),&cursor);
+                if(!PtInRect(self.wheelRegion,cursor))return SendMessageW(GetParent(edit),msg,wp,lp);
+            }
+            UINT lines=3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);
+            self.wheelRemainder+=GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps=self.wheelRemainder/WHEEL_DELTA;
+            self.wheelRemainder%=WHEEL_DELTA;
+            if(lines==WHEEL_PAGESCROLL){
+                for(int i=0;i<abs(steps);++i)SendMessageW(edit,WM_VSCROLL,steps>0?SB_PAGEUP:SB_PAGEDOWN,0);
+            }else if(steps)SendMessageW(edit,EM_LINESCROLL,0,-steps*int(lines));
+            return 0;
+        }
+        if(msg==WM_SETTEXT)self.wheelRemainder=0;
+        auto result=DefSubclassProc(edit,msg,wp,lp);
+        switch(msg){
+        case WM_KEYDOWN:case WM_CHAR:case WM_VSCROLL:case EM_LINESCROLL:case EM_SCROLLCARET:
+        case WM_MOUSEMOVE:case WM_TIMER:case WM_SETTEXT:case WM_SIZE:{
+            RECT r=self.gutter();
+            InvalidateRect(GetParent(edit),&r,FALSE);
+            break;
+        }}
+        return result;
+    }
+};
+
+TextScroll scrollbar;
 
 // All arguments are in screen coordinates, including negative virtual desktop coordinates.
 RECT place(RECT work, RECT selected, RECT tools, bool full, LONG w, LONG h) {
@@ -103,11 +215,11 @@ void position(RECT selected,RECT tools,bool full) {
     RECT work=m.rcWork;
     LONG w=std::min<LONG>(360, work.right-work.left);
     if(measuredWidth!=w){
-        RECT body{0,0,std::max<LONG>(1,w-24-gutterWidth),0};
+        RECT body{0,0,std::max<LONG>(1,w-2*panelPadding-gutterWidth),0};
         HDC dc=GetDC(window);auto old=SelectObject(dc,font);
         DrawTextW(dc,text.c_str(),-1,&body,DT_CALCRECT|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
         SelectObject(dc,old);ReleaseDC(window,dc);
-        measuredHeight=std::max<LONG>(minimumHeight,body.bottom+70);measuredWidth=w;
+        measuredHeight=std::max<LONG>(minimumHeight,body.bottom+panelHeaderHeight+2*panelPadding);measuredWidth=w;
     }
     LONG h=std::min<LONG>(measuredHeight,(work.bottom-work.top)*9/10);
     RECT r=place(work,selected,tools,full,w,h),old{};
@@ -117,7 +229,6 @@ void position(RECT selected,RECT tools,bool full) {
 }
 
 void setText(const std::wstring &value){
-    wheelRemainder=0;
     text.clear();
     // Rich Edit counts a paragraph break as one character in selection ranges.
     for(size_t i=0;i<value.size();++i){
@@ -160,61 +271,37 @@ LRESULT CALLBACK proc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_CREATE:{
         brush=CreateSolidBrush(background);
-        font=CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
-                         CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+        font=createBodyFont();
         direction=CreateWindowW(L"BUTTON",L"切换翻译方向",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,wnd,(HMENU)1,nullptr,nullptr);
         closeButton=CreateWindowW(L"BUTTON",L"关闭面板",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,wnd,(HMENU)2,nullptr,nullptr);
-        content=CreateWindowW(MSFTEDIT_CLASS,L"",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,
-                              0,0,0,0,wnd,nullptr,nullptr,nullptr);
-        SendMessageW(content,WM_SETFONT,(WPARAM)font,FALSE);
-        SendMessageW(content,EM_SETBKGNDCOLOR,0,background);
-        SendMessageW(content,EM_SETTARGETDEVICE,0,0);
-        HDC dc=GetDC(content);auto old=SelectObject(dc,font);TEXTMETRICW metrics{};
-        GetTextMetricsW(dc,&metrics);SelectObject(dc,old);ReleaseDC(content,dc);
-        lineHeight=std::max(1,int(metrics.tmHeight));
-        nativeEdit=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(content,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(editProc)));
-        return content && direction && closeButton ? 0 : -1;
+        content=createBody(wnd,GetModuleHandleW(nullptr),font);
+        if(!content || !direction || !closeButton || !scrollbar.attach(content,font))return -1;
+        ShowWindow(content,SW_SHOWNA);
+        return 0;
     }
     case WM_SIZE:{
         int w=LOWORD(lp),h=HIWORD(lp);
         MoveWindow(direction,w-140,4,92,32,TRUE);MoveWindow(closeButton,w-44,1,38,38,TRUE);
-        MoveWindow(content,12,45,std::max(1,w-24-gutterWidth),std::max(1,h-56),TRUE);
+        const RECT body=bodyBounds({0,0,w,h});
+        MoveWindow(content,body.left,body.top,std::max(1L,body.right-body.left),std::max(1L,body.bottom-body.top),TRUE);
         auto region=CreateRoundRectRgn(0,0,w+1,h+1,12,12);
         if(!SetWindowRgn(wnd,region,TRUE))DeleteObject(region);
         return 0;
     }
     case WM_PAINT:{
         PAINTSTRUCT ps;auto dc=BeginPaint(wnd,&ps);FillRect(dc,&ps.rcPaint,brush);SelectObject(dc,font);
-        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(245,245,245));RECT title{12,0,135,40};
+        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(245,245,245));RECT title{panelPadding,0,135,40};
         DrawTextW(dc,extracting?L"提取文案":L"离线翻译",-1,&title,DT_SINGLELINE|DT_VCENTER);
-        auto s=scrollThumb(wnd);
-        if(s.maxLine){
-            // White at 20% opacity over the panel's solid background.
-            constexpr int tone=(255+4*GetRValue(background))/5;
-            SetDCBrushColor(dc,RGB(tone,tone,tone));SelectObject(dc,GetStockObject(DC_BRUSH));
-            SelectObject(dc,GetStockObject(NULL_PEN));
-            RoundRect(dc,s.thumb.left,s.thumb.top,s.thumb.right,s.thumb.bottom,6,6);
+        {
+            Gdiplus::Graphics graphics(dc);
+            scrollbar.paint(graphics);
         }
         EndPaint(wnd,&ps);return 0;
     }
-    case WM_LBUTTONDOWN:{
-        auto s=scrollThumb(wnd);POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-        if(s.maxLine && PtInRect(&s.track,p)){
-            if(p.y>=s.thumb.top && p.y<s.thumb.bottom){grabOffset=p.y-s.thumb.top;SetCapture(wnd);}
-            else SendMessageW(content,WM_VSCROLL,p.y<s.thumb.top?SB_PAGEUP:SB_PAGEDOWN,0);
-        }
-        return 0;
-    }
-    case WM_MOUSEMOVE:
-        if(grabOffset>=0){
-            auto s=scrollThumb(wnd);
-            int travel=(s.track.bottom-s.track.top)-(s.thumb.bottom-s.thumb.top);
-            if(s.maxLine && travel>0)
-                scrollTo(s,MulDiv(std::clamp(GET_Y_LPARAM(lp)-grabOffset-int(s.track.top),0,travel),s.maxLine,travel));
-        }
-        return 0;
+    case WM_LBUTTONDOWN: scrollbar.press(wnd,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
+    case WM_MOUSEMOVE: scrollbar.drag(GET_Y_LPARAM(lp));return 0;
     case WM_LBUTTONUP: if(GetCapture()==wnd)ReleaseCapture();return 0;
-    case WM_CAPTURECHANGED: grabOffset=-1;return 0;
+    case WM_CAPTURECHANGED: scrollbar.grabOffset=-1;return 0;
     case WM_DRAWITEM:{
         auto item=reinterpret_cast<DRAWITEMSTRUCT*>(lp);auto dc=item->hDC;
         FillRect(dc,&item->rcItem,brush);SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);
@@ -248,8 +335,6 @@ LRESULT CALLBACK proc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
     return DefWindowProcW(wnd,msg,wp,lp);
 }
 bool create(HINSTANCE app,HWND parent){
-    static HMODULE richEdit=LoadLibraryW(L"Msftedit.dll");
-    if(!richEdit)return false;
     WNDCLASSW wc{};wc.hInstance=app;wc.lpfnWndProc=proc;wc.lpszClassName=L"SCREENTranslationPanel";
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     RegisterClassW(&wc);
