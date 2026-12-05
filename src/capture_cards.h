@@ -1362,7 +1362,10 @@ inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor) {
     const auto dock = docks.find(monitor);
     if (parent && (dock == docks.end() || (!dock->second.collapsed && !dock->second.animating)))
         startMotion(*cards.back(), Motion::Entering);
-    arrange(monitor);
+    if (parent && dock != docks.end() && dock->second.collapsed && !dock->second.animating)
+        toggleDock(dock->second);
+    else
+        arrange(monitor);
     return true;
 }
 
