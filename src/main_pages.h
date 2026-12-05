@@ -1,4 +1,5 @@
 #pragma once
+#include "ui_button.h"
 
 constexpr COLORREF pageBg = theme::gray(22);
 constexpr COLORREF pageAccent = theme::white;
@@ -48,14 +49,15 @@ void toggleStartup(HWND wnd,const wchar_t *keyPath=startupKey) {
     }
     startupEnabled=readStartup(keyPath);
     SetDlgItemTextW(wnd,308,startupEnabled?L"自启已开启":L"自启已关闭");
-    SetDlgItemTextW(wnd,309,status==ERROR_SUCCESS?L"启动设置已更新。":L"无法更新登录启动项，请检查文件路径及系统权限。");
+    toast::show(wnd, status == ERROR_SUCCESS ? L"启动设置已更新。" : L"无法更新登录启动项，请检查文件路径及系统权限。",
+                status == ERROR_SUCCESS ? toast::Kind::Success : toast::Kind::Error);
     InvalidateRect(GetDlgItem(wnd,308),nullptr,FALSE);
 }
 
 void switchPage(HWND wnd,bool settings) {
     settingsPage=settings;
     for(int id:{210,216,217})ShowWindow(GetDlgItem(wnd,id),settings?SW_HIDE:SW_SHOW);
-    for(int id:{301,302,303,304,305,306,307,308,309,310,311,312,313,110,111,112,113,114,115,116,117,118,119})
+    for(int id:{301,302,303,304,305,306,307,308,310,311,312,313,110,111,112,113,114,115,116,117,118,119})
         ShowWindow(GetDlgItem(wnd,id),settings?SW_SHOW:SW_HIDE);
     if(settings){
         SetDlgItemTextW(wnd,311,hideHomeOnCapture?L"已开启":L"已关闭");
@@ -127,7 +129,6 @@ bool drawPageControl(const DRAWITEMSTRUCT *item) {
     int saved=SaveDC(dc);
     bool nav=id==212 || id==213;
     bool active=(id==212&&!settingsPage)||(id==213&&settingsPage);
-    bool pressed=(item->itemState&ODS_SELECTED)!=0;
     bool primary=id==115;
     Graphics g(dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -141,46 +142,50 @@ bool drawPageControl(const DRAWITEMSTRUCT *item) {
     }else{
         COLORREF bg=primary?pageAccent:nav?(active?theme::gray(55):pageBg):
             id==216?theme::gray(30):id==217?theme::gray(46):theme::gray(44);
-        if(pressed) bg=primary?theme::gray(199):theme::gray(72);
-        SolidBrush fill(Color(255,GetRValue(bg),GetGValue(bg),GetBValue(bg)));
-        g.FillRectangle(&fill,0,0,int(w),int(h));
-        Pen line(Color(255,207,207,207),1.5f);
-        if(active){SolidBrush marker(Color(255,233,233,233));g.FillRectangle(&marker,0,5,2,int(h)-10);}
-        if(nav){
-            float x=w*.23f,y=h*.5f;
-            if(id==212){
-                PointF roof[]={{x-7,y},{x,y-6},{x+7,y},{x+7,y+6},{x-7,y+6},{x-7,y}};
-                g.DrawLines(&line,roof,6);
-            }else{
-                for(int j=0;j<3;++j){float yy=y-5+j*5;float knob=x+(j==1?3:-2);
-                    g.DrawLine(&line,x-7,yy,x+7,yy);g.DrawLine(&line,knob,yy-2,knob,yy+2);}
+        Color surface;
+        surface.SetFromCOLORREF(bg);
+        const Color foreground = primary ? Color(255,28,28,28) :
+                                 id==216 ? Color(255,169,169,169) : Color(255,235,235,235);
+        ui_button::paint(g, {0.0f, 0.0f, float(w), float(h)}, {surface, foreground, 0},
+                         ui_button::nativeState(*item), [&](Color color) {
+            Pen line(Color(255,207,207,207),1.5f);
+            if(active){SolidBrush marker(Color(255,233,233,233));g.FillRectangle(&marker,0,5,2,int(h)-10);}
+            if(nav){
+                float x=w*.23f,y=h*.5f;
+                if(id==212){
+                    PointF roof[]={{x-7,y},{x,y-6},{x+7,y},{x+7,y+6},{x-7,y+6},{x-7,y}};
+                    g.DrawLines(&line,roof,6);
+                }else{
+                    for(int j=0;j<3;++j){float yy=y-5+j*5;float knob=x+(j==1?3:-2);
+                        g.DrawLine(&line,x-7,yy,x+7,yy);g.DrawLine(&line,knob,yy-2,knob,yy+2);}
+                }
+            }else if(id==217){
+                float x=w-22.f,y=18.f;
+                g.DrawLine(&line,x-8,y+8,x,y);g.DrawLine(&line,x-8,y,x,y);g.DrawLine(&line,x,y,x,y+8);
+            }else if(id==216){
+                Pen hatch(Color(255,54,54,54),1.f);
+                for(int k=0;k<90;k+=7)g.DrawLine(&hatch,int(w)-k,0,int(w),k);
+            }else if(id==308 || id==311){
+                bool enabled = id==308 ? startupEnabled : hideHomeOnCapture;
+                float x=w-26.f,y=h*.5f;
+                Pen track(enabled?Color(255,230,230,230):Color(255,141,141,141),2.f);
+                g.DrawEllipse(&track,x-5,y-5,10.f,10.f);
+                if(enabled){SolidBrush on(Color(255,230,230,230));g.FillEllipse(&on,x-2.5f,y-2.5f,5.f,5.f);}
             }
-        }else if(id==217){
-            float x=w-22.f,y=18.f;
-            g.DrawLine(&line,x-8,y+8,x,y);g.DrawLine(&line,x-8,y,x,y);g.DrawLine(&line,x,y,x,y+8);
-        }else if(id==216){
-            Pen hatch(Color(255,54,54,54),1.f);
-            for(int k=0;k<90;k+=7)g.DrawLine(&hatch,int(w)-k,0,int(w),k);
-        }else if(id==308 || id==311){
-            bool enabled = id==308 ? startupEnabled : hideHomeOnCapture;
-            float x=w-26.f,y=h*.5f;
-            Pen track(enabled?Color(255,230,230,230):Color(255,141,141,141),2.f);
-            g.DrawEllipse(&track,x-5,y-5,10.f,10.f);
-            if(enabled){SolidBrush on(Color(255,230,230,230));g.FillEllipse(&on,x-2.5f,y-2.5f,5.f,5.f);}
-        }
-        wchar_t label[64]{};GetWindowTextW(item->hwndItem,label,ARRAYSIZE(label));
-        Font labelFont(dc,homeHeading);
-        SolidBrush ink(primary?Color(255,28,28,28):id==216?Color(255,169,169,169):Color(255,235,235,235));
-        RectF box(0,0,float(w),float(h));
-        StringFormat format;
-        format.SetAlignment(StringAlignmentCenter);
-        format.SetLineAlignment(StringAlignmentCenter);
-        if(nav){box.X=w/3.f;box.Width-=box.X;}
-        if(id==217||id==216){box.X=16;box.Width-=32;box.Height-=12;
-            format.SetAlignment(StringAlignmentNear);format.SetLineAlignment(StringAlignmentFar);}
-        if(id==308 || id==311)box.Width-=24;
-        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        g.DrawString(label,-1,&labelFont,box,&format,&ink);
+            wchar_t label[64]{};GetWindowTextW(item->hwndItem,label,ARRAYSIZE(label));
+            Font labelFont(dc,homeHeading);
+            SolidBrush ink(color);
+            RectF box(0,0,float(w),float(h));
+            StringFormat format;
+            format.SetAlignment(StringAlignmentCenter);
+            format.SetLineAlignment(StringAlignmentCenter);
+            if(nav){box.X=w/3.f;box.Width-=box.X;}
+            if(id==217||id==216){box.X=16;box.Width-=32;box.Height-=12;
+                format.SetAlignment(StringAlignmentNear);format.SetLineAlignment(StringAlignmentFar);}
+            if(id==308 || id==311)box.Width-=24;
+            g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+            g.DrawString(label,-1,&labelFont,box,&format,&ink);
+        });
         if(item->itemState&ODS_FOCUS){Pen focus(Color(180,181,181,181),1.f);focus.SetDashStyle(DashStyleDot);
             g.DrawRectangle(&focus,3,3,int(w)-7,int(h)-7);}    }
     RestoreDC(dc,saved);

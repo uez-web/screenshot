@@ -1,19 +1,21 @@
 #pragma once
+#include "ui_button.h"
 #include "floating_card.h"
+#include <string_view>
 
 namespace image_editor {
 using namespace Gdiplus;
 
 enum Tool { Screenshot, Import, Extract, Translate, Pan, Freehand, Outline, Solid, Circle,
-            Line, Arrow, Mosaic, Text, ColorPicker, Undo, Redo, Save, Done,
+            Line, Arrow, Mosaic, Text, ColorPicker, Undo, Redo, Clear, Save, Done,
             MinimizeWindow, MaximizeWindow, CloseWindow, ToolCount };
 constexpr const wchar_t *labels[] = {L"截图", L"导入图片", L"提取文案", L"文案翻译",
     L"移动画布", L"画笔", L"空心矩形", L"实心矩形", L"空心圆", L"直线", L"箭头", L"马赛克", L"插入文案", L"颜色",
-    L"撤销 (Ctrl+Z)", L"重做 (Ctrl+Y)", L"保存", L"完成",
+    L"撤销 (Ctrl+Z)", L"重做 (Ctrl+Y)", L"清除所有编辑", L"保存", L"完成",
     L"最小化", L"最大化 / 还原", L"关闭"};
 struct ToolGroup { Tool first, last; };
 constexpr ToolGroup toolGroups[] = {{Screenshot, Import}, {Extract, Translate},
-                                    {Pan, Pan}, {Freehand, Text}, {ColorPicker, ColorPicker}, {Undo, Redo}};
+                                    {Pan, Pan}, {Freehand, Text}, {ColorPicker, ColorPicker}, {Undo, Clear}};
 constexpr COLORREF palette[] = {
     RGB(232, 54, 56), RGB(245, 125, 38), RGB(249, 180, 37), RGB(248, 222, 69),
     RGB(145, 201, 60), RGB(49, 175, 86), RGB(22, 147, 104), RGB(32, 181, 171),
@@ -27,26 +29,31 @@ constexpr int palettePadding = 10;
 constexpr int pickerIconWidth = 30;
 constexpr SIZE paletteSize{paletteColumns * swatchSize + 2 * palettePadding,
                            (ARRAYSIZE(palette) / paletteColumns) * swatchSize + 2 * palettePadding};
-constexpr const wchar_t *translationChoices[] = {L"英译中", L"中译英"};
+constexpr const wchar_t *translationChoices[] = {L"英 → 中", L"中 → 英"};
 constexpr int translationRowHeight = 34;
-constexpr SIZE translationSize{136, int(ARRAYSIZE(translationChoices)) * translationRowHeight + 2 * palettePadding};
+inline SIZE translationSize() {
+    static const int rowWidth = std::max(ui_button::textButtonWidth(translationChoices[0], FontStyleBold),
+                                         ui_button::textButtonWidth(translationChoices[1], FontStyleBold));
+    return {rowWidth + 2 * palettePadding, int(ARRAYSIZE(translationChoices)) * translationRowHeight + 2 * palettePadding};
+}
 enum class Picker { None, Palette, Translation };
 constexpr UINT finishedText = WM_APP + 41;
-constexpr int toolbarHeight = 50;
-constexpr int toolSize = 30;
-constexpr int toolTop = 10;
-constexpr int preferredButtonWidth = 44;
+constexpr int toolbarHeight = 48;
+constexpr int toolSize = 26;
+constexpr int toolTop = (toolbarHeight - toolSize) / 2;
+constexpr int preferredButtonWidth = 38;
 constexpr int toolRowPitch = 40;
 constexpr int groupPadding = 4;
+constexpr int groupVerticalPadding = 2;
 constexpr int groupGap = 10;
 constexpr int minimumWindowWidth = 1200;
 constexpr int minimumWindowHeight = 420;
-constexpr int shadowSpread = 14;
+constexpr int shadowSpread = 28;
 constexpr int shadowDrop = 3;
-constexpr BYTE windowShade = 21;
 constexpr int footerHeight = 34;
 constexpr int footerInset = 12;
-constexpr int margin = 20;
+constexpr wchar_t saveButtonText[] = L"Save";
+constexpr wchar_t doneButtonText[] = L"Done";
 constexpr int tile = 14;
 
 struct Hooks {
@@ -65,16 +72,25 @@ struct TextAnnotation {
 constexpr size_t noTextAnnotation = size_t(-1);
 constexpr int annotationFontSize = 18;
 constexpr wchar_t annotationFontFamily[] = L"Microsoft YaHei UI";
+constexpr FontStyle annotationFontStyle = FontStyleRegular;
 struct EditPatch {
     Rect region;
     std::vector<DWORD> pixels;
     size_t textIndex{noTextAnnotation};
     TextAnnotation text;
+    std::unique_ptr<Bitmap> image;
+    std::vector<TextAnnotation> annotations;
+    bool clearsCanvas{}, rasterEdited{};
     uint64_t before{}, after{};
+
+    size_t pixelBytes() const {
+        return image ? size_t(image->GetWidth()) * image->GetHeight() * sizeof(DWORD) :
+                       pixels.size() * sizeof(DWORD);
+    }
 };
 struct Editor {
     Hooks hooks{};
-    HWND window{}, output{}, tooltip{}, shadow{}, pickerWindow{};
+    HWND window{}, output{}, outputCopy{}, tooltip{}, shadow{}, pickerWindow{};
     HFONT outputFont{};
     translation_panel::TextScroll outputScroll;
     HICON logo{};
@@ -83,7 +99,8 @@ struct Editor {
     POINT resizeStart{};
     WPARAM resizeEdge{};
     bool syncingFrame{}, roundedFrame{};
-    std::unique_ptr<Bitmap> image, preview;
+    std::unique_ptr<Bitmap> image, originalImage, preview;
+    bool rasterEdited{};
     std::array<RECT, ToolCount> buttons{};
     RECT canvas{}, view{}, panel{}, panelClose{}, zoomButton{};
     double zoom{}, viewScale{1.0};
@@ -93,7 +110,7 @@ struct Editor {
     bool rawKeyboardRegistered{};
     unsigned rawAltKeys{};
     int zoomWheelDelta{};
-    bool zoomHot{}, zoomPressed{};
+    bool zoomHot{}, zoomPressed{}, panelCloseHot{};
     int toolbarBottom{toolbarHeight};
     Tool tool{Outline};
     size_t colorIndex{};
@@ -124,7 +141,7 @@ struct Editor {
     std::deque<EditPatch> undo, redo;
     size_t historyBytes{};
     uint64_t revision{}, savedRevision{}, nextRevision{};
-    std::wstring outputTitle;
+    bool outputIsTranslation{};
     std::thread worker;
     translation::Handle cancel;
     std::mutex mutex;
@@ -142,25 +159,33 @@ inline Color swatchColor(size_t index) {
 
 inline Color annotationColor() { return swatchColor(state.colorIndex); }
 
-inline void fill(HDC dc, const RECT &r, BYTE shade) {
-    SetDCBrushColor(dc, theme::gray(shade));
+inline void fill(HDC dc, const RECT &r, COLORREF color) {
+    SetDCBrushColor(dc, color);
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 
-inline void roundedToolbarRect(Graphics &g, Brush &brush, float x, float y, float w, float h) {
-    float d = std::min(w, h);
-    GraphicsPath path;
-    path.AddArc(x, y, d, d, 180, 90);
-    path.AddArc(x + w - d, y, d, d, 270, 90);
-    path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-    path.AddArc(x, y + h - d, d, d, 90, 90);
-    path.CloseFigure();
-    g.FillPath(&brush, &path);
+inline void paintCanvasBackground(HDC dc, RECT area, POINT gridOrigin) {
+    fill(dc, area, theme::canvasBackground);
+    static constexpr int spacing = 24;
+    static constexpr unsigned gridOpacityPermille = 15;
+    constexpr auto channel = [](unsigned shift) {
+        const unsigned ink = (theme::primary >> shift) & 255;
+        const unsigned base = (theme::canvasBackground >> shift) & 255;
+        return (ink * gridOpacityPermille + base * (1000 - gridOpacityPermille) + 500) / 1000;
+    };
+    constexpr COLORREF grid = RGB(channel(0), channel(8), channel(16));
+    auto firstLine = [](LONG start, LONG origin) {
+        return start + ((origin - start) % spacing + spacing) % spacing;
+    };
+    for (LONG x = firstLine(area.left, gridOrigin.x); x < area.right; x += spacing)
+        fill(dc, {x, area.top, x + 1, area.bottom}, grid);
+    for (LONG y = firstLine(area.top, gridOrigin.y); y < area.bottom; y += spacing)
+        fill(dc, {area.left, y, area.right, y + 1}, grid);
 }
 
 inline void label(Graphics &g, const wchar_t *text, RectF r, float size, Color color,
-                  StringAlignment alignment = StringAlignmentNear) {
-    Font font(L"Microsoft YaHei UI", size, FontStyleRegular, UnitPixel);
+                  StringAlignment alignment = StringAlignmentNear, FontStyle style = FontStyleRegular) {
+    Font font(L"Microsoft YaHei UI", size, style, UnitPixel);
     StringFormat format;
     format.SetLineAlignment(StringAlignmentCenter);
     format.SetAlignment(alignment);
@@ -168,28 +193,12 @@ inline void label(Graphics &g, const wchar_t *text, RectF r, float size, Color c
     g.DrawString(text, -1, &font, r, &format, &ink);
 }
 
-inline void buttonLabel(Graphics &g, const wchar_t *text, RECT r, Color color) {
-    constexpr float size = 13;
-    FontFamily font(L"Microsoft YaHei UI");
-    GraphicsPath glyphs;
-    RectF inkBounds;
-    if (glyphs.AddString(text, -1, &font, FontStyleRegular, size, PointF(0, 0),
-                         StringFormat::GenericTypographic()) != Ok ||
-        glyphs.GetBounds(&inkBounds) != Ok || inkBounds.IsEmptyArea()) {
-        label(g, text, {float(r.left), float(r.top), float(r.right - r.left), float(r.bottom - r.top)},
-              size, color, StringAlignmentCenter);
-        return;
-    }
-    Matrix offset;
-    offset.Translate((r.left + r.right - inkBounds.Width) / 2 - inkBounds.X,
-                     (r.top + r.bottom - inkBounds.Height) / 2 - inkBounds.Y);
-    glyphs.Transform(&offset);
-    SolidBrush ink(color);
-    g.FillPath(&ink, &glyphs);
+inline std::wstring zoomButtonText() {
+    return std::to_wstring(std::max(1L, std::lround(state.viewScale * 100))) + L"%";
 }
 
 inline void icon(Graphics &g, Tool tool, Color color) {
-    Pen p(color, 1.8f);
+    Pen p(color, 1.95f);
     p.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
     p.SetLineJoin(LineJoinRound);
     SolidBrush brush(color);
@@ -278,6 +287,16 @@ inline void icon(Graphics &g, Tool tool, Color color) {
         g.DrawBezier(&p, x(3), 8, x(12), 8, x(17), 7, x(17), 16);
         break;
     }
+    case Clear:
+        g.DrawLine(&p, 3, 5, 17, 5);
+        g.DrawLine(&p, 7, 2, 13, 2);
+        g.DrawLine(&p, 9, 9, 9, 14);
+        g.DrawLine(&p, 12, 9, 12, 14);
+        {
+            Point bin[] = {{5, 5}, {6, 17}, {15, 17}, {16, 5}};
+            g.DrawLines(&p, bin, ARRAYSIZE(bin));
+        }
+        break;
     case MinimizeWindow:
         g.DrawLine(&p, 4, 13, 16, 13);
         break;
@@ -386,18 +405,15 @@ inline void layoutTextInput() {
     int lines = int(SendMessageW(state.textInput, EM_GETLINECOUNT, 0, 0));
     boxHeight = std::clamp(lines * int(std::max(1L, metrics.tmHeight)) + 2 * textBoxVerticalInset + 2, 40, maxHeight);
     placeTextBox(boxWidth, boxHeight);
-}
-
-inline RECT canvasViewport() {
-    RECT viewport = state.canvas;
-    InflateRect(&viewport, -margin, -margin);
-    return viewport;
+    // The native edit paints transparent glyphs over the canvas. Erase old
+    // glyphs even when the new text fits in the same box.
+    if (EqualRect(&previous, &state.textBox)) InvalidateRect(state.textInput, nullptr, TRUE);
 }
 
 inline bool layoutImageView(const POINT *zoomAnchor = nullptr, bool canvasChanged = false) {
     RECT fit{};
     if (state.image) {
-        const RECT viewport = canvasViewport();
+        const RECT &viewport = state.canvas;
         const int availableW = std::max(1L, viewport.right - viewport.left);
         const int availableH = std::max(1L, viewport.bottom - viewport.top);
         state.viewScale = state.zoom > 0 ? state.zoom :
@@ -448,28 +464,35 @@ inline void layout(const POINT *zoomAnchor = nullptr) {
         }
         x += groupPadding + groupGap;
     }
-    reserveGroup(2 * buttonWidth + 6);
-    state.buttons[Save] = {x, y, x + buttonWidth, y + toolSize};
-    x += buttonWidth + 6;
-    state.buttons[Done] = {x, y, x + buttonWidth, y + toolSize};
+    static const int saveWidth = ui_button::textButtonWidth(saveButtonText, FontStyleRegular);
+    static const int doneWidth = ui_button::textButtonWidth(doneButtonText, FontStyleRegular);
+    reserveGroup(saveWidth + doneWidth + 6);
+    state.buttons[Save] = {x, y, x + saveWidth, y + toolSize};
+    x += saveWidth + 6;
+    state.buttons[Done] = {x, y, x + doneWidth, y + toolSize};
     state.toolbarBottom = toolbarHeight + y - toolTop;
     x = windowControlsLeft;
     for (int i = MinimizeWindow; i <= CloseWindow; ++i) {
         state.buttons[i] = {x, toolTop, x + buttonWidth, toolTop + toolSize};
         x += buttonWidth + 2;
     }
-    state.canvas = {0, state.toolbarBottom, client.right, client.bottom - footerHeight};
-    state.zoomButton = {footerInset, client.bottom - footerHeight + 4, footerInset + 60, client.bottom - 4};
+    state.canvas = {0, state.toolbarBottom, client.right, client.bottom};
     if (state.panelVisible) {
-        state.panel = {client.right - 308, state.toolbarBottom, client.right, client.bottom - footerHeight};
+        state.panel = {client.right - 308, state.toolbarBottom, client.right, client.bottom};
         const int right = client.right - translation_panel::panelPadding;
         state.panelClose = {right - 30, state.toolbarBottom + 8, right, state.toolbarBottom + 38};
         state.canvas.right = state.panel.left;
+        const int left = state.panel.left + translation_panel::panelPadding;
+        constexpr int size = translation_panel::headerButtonSize;
+        SetWindowPos(state.outputCopy, nullptr, left, state.toolbarBottom + 7, size, size,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         const RECT body = translation_panel::bodyBounds(state.panel);
         SetWindowPos(state.output, nullptr, body.left, body.top, std::max(1L, body.right - body.left),
                      std::max(1L, body.bottom - body.top), SWP_NOZORDER | SWP_NOACTIVATE);
     }
     layoutImageView(zoomAnchor, !EqualRect(&oldCanvas, &state.canvas));
+    const int zoomWidth = ui_button::textButtonWidth(zoomButtonText().c_str(), FontStyleBold);
+    state.zoomButton = {footerInset, client.bottom - footerHeight + 4, footerInset + zoomWidth, client.bottom - 4};
     if (state.tooltip) {
         for (UINT_PTR i = 0; i < ToolCount; ++i) {
             TOOLINFOW tip{sizeof(tip)};
@@ -494,7 +517,7 @@ inline bool canZoom() {
 
 inline bool canPan() {
     if (!canZoom()) return false;
-    const RECT viewport = canvasViewport();
+    const RECT &viewport = state.canvas;
     return state.view.right - state.view.left > viewport.right - viewport.left ||
            state.view.bottom - state.view.top > viewport.bottom - viewport.top;
 }
@@ -567,8 +590,7 @@ inline void endCanvasPan() {
 }
 
 inline bool hitsCanvasImage(POINT p) {
-    const RECT viewport = canvasViewport();
-    return PtInRect(&viewport, p) && PtInRect(&state.view, p);
+    return PtInRect(&state.canvas, p) && PtInRect(&state.view, p);
 }
 
 inline bool drawingTool(Tool tool) {
@@ -703,12 +725,40 @@ inline void invalidateEdit() {
     InvalidateRect(state.window, nullptr, FALSE);
 }
 
+inline bool saveEditPatch(EditPatch patch) {
+    patch.before = state.revision;
+    patch.after = state.nextRevision + 1;
+    try {
+        state.undo.push_back(std::move(patch));
+    } catch (...) {
+        return false;
+    }
+    for (const auto &undone : state.redo) state.historyBytes -= undone.pixelBytes();
+    state.redo.clear();
+    state.historyBytes += state.undo.back().pixelBytes();
+    constexpr size_t historyBudget = 128 * 1024 * 1024;
+    while (state.historyBytes > historyBudget && state.undo.size() > 1) {
+        state.historyBytes -= state.undo.front().pixelBytes();
+        state.undo.pop_front();
+    }
+    state.revision = ++state.nextRevision;
+    return true;
+}
+
+inline std::unique_ptr<Bitmap> cloneCanvasImage(Bitmap &source) {
+    std::unique_ptr<Bitmap> clone(source.Clone(Rect(0, 0, imageWidth(), imageHeight()), PixelFormat32bppARGB));
+    return clone && clone->GetLastStatus() == Ok ? std::move(clone) : nullptr;
+}
+
 inline bool recordEdit(Rect requested, size_t textIndex = noTextAnnotation) {
     Rect region;
     EditPatch patch;
     patch.textIndex = textIndex;
     if (textIndex == noTextAnnotation) {
         if (!Rect::Intersect(region, requested, Rect(0, 0, imageWidth(), imageHeight()))) return false;
+        if (!state.originalImage) state.originalImage = cloneCanvasImage(*state.image);
+        if (!state.originalImage) return false;
+        patch.rasterEdited = state.rasterEdited;
         patch.region = region;
         try {
             patch.pixels.resize(size_t(region.Width) * region.Height);
@@ -725,23 +775,8 @@ inline bool recordEdit(Rect requested, size_t textIndex = noTextAnnotation) {
     } else if (textIndex < state.annotations.size()) {
         patch.text = state.annotations[textIndex];
     }
-    patch.before = state.revision;
-    patch.after = state.nextRevision + 1;
-    try {
-        state.undo.push_back(std::move(patch));
-    } catch (...) {
-        return false;
-    }
-    for (const auto &undone : state.redo) state.historyBytes -= undone.pixels.size() * sizeof(DWORD);
-    state.redo.clear();
-    state.historyBytes += state.undo.back().pixels.size() * sizeof(DWORD);
-    // Keep the latest edit reversible, even if it alone uses the entire budget.
-    constexpr size_t historyBudget = 128 * 1024 * 1024;
-    while (state.historyBytes > historyBudget && state.undo.size() > 1) {
-        state.historyBytes -= state.undo.front().pixels.size() * sizeof(DWORD);
-        state.undo.pop_front();
-    }
-    state.revision = ++state.nextRevision;
+    if (!saveEditPatch(std::move(patch))) return false;
+    if (textIndex == noTextAnnotation) state.rasterEdited = true;
     return true;
 }
 
@@ -755,7 +790,11 @@ inline void stepHistory(bool redo) {
         return;
     }
     auto &patch = from.back();
-    if (patch.textIndex != noTextAnnotation) {
+    if (patch.clearsCanvas) {
+        if (patch.image) state.image.swap(patch.image);
+        state.annotations.swap(patch.annotations);
+        std::swap(state.rasterEdited, patch.rasterEdited);
+    } else if (patch.textIndex != noTextAnnotation) {
         if (!patch.text.glyphs) {
             patch.text = std::move(state.annotations.back());
             state.annotations.pop_back();
@@ -778,6 +817,7 @@ inline void stepHistory(bool redo) {
                              patch.pixels.data() + size_t(y) * patch.region.Width);
         }
         state.image->UnlockBits(&data);
+        std::swap(state.rasterEdited, patch.rasterEdited);
     }
     state.revision = redo ? patch.after : patch.before;
     to.back() = std::move(patch);
@@ -878,9 +918,8 @@ inline void paintAnnotations(Graphics &graphics, bool preview = false) {
 }
 
 inline std::unique_ptr<Bitmap> flattenAnnotations() {
-    std::unique_ptr<Bitmap> result(state.image->Clone(Rect(0, 0, imageWidth(), imageHeight()),
-                                                       PixelFormat32bppARGB));
-    if (!result || result->GetLastStatus() != Ok) return {};
+    auto result = cloneCanvasImage(*state.image);
+    if (!result) return {};
     Graphics graphics(result.get());
     paintAnnotations(graphics);
     return result;
@@ -933,8 +972,9 @@ inline bool allowReplace() {
 
 inline void hidePanel() {
     if (state.cancel.h) SetEvent(state.cancel.h);
-    state.panelVisible = false;
+    state.panelVisible = state.panelCloseHot = false;
     ShowWindow(state.output, SW_HIDE);
+    ShowWindow(state.outputCopy, SW_HIDE);
     layout();
     InvalidateRect(state.window, nullptr, FALSE);
 }
@@ -946,6 +986,8 @@ inline void replace(std::unique_ptr<Bitmap> image) {
     clearGestureRaster();
     state.preview.reset();
     state.image = std::move(image);
+    state.originalImage.reset();
+    state.rasterEdited = false;
     state.zoom = 0;
     state.viewOffset = {};
     state.zoomWheelDelta = 0;
@@ -996,7 +1038,7 @@ inline void importImage() {
     Bitmap file(path, FALSE);
     auto image = rasterize(file);
     if (!image) {
-        MessageBoxW(state.window, L"无法打开这张图片，或图片尺寸超出支持范围。", L"SCREEN", MB_ICONWARNING);
+        toast::show(state.window, L"无法打开这张图片，或图片尺寸超出支持范围。", toast::Kind::Error);
         return;
     }
     if (!allowReplace()) return;
@@ -1018,12 +1060,14 @@ inline void save() {
     if (image && savePng(image, path)) {
         state.savedRevision = state.revision;
         state.dirty = false;
+        toast::show(state.window, L"图片已保存。", toast::Kind::Success);
     }
-    else MessageBoxW(state.window, L"无法保存图片。", L"SCREEN", MB_ICONWARNING);
+    else toast::show(state.window, L"无法保存图片。", toast::Kind::Error);
     if (image) GlobalFree(image);
 }
 
-inline void applyText(POINT p, const std::wstring &text, Color ink, size_t index = noTextAnnotation) {
+inline void applyText(POINT p, const std::wstring &text, Color ink, size_t index = noTextAnnotation,
+                      std::shared_ptr<GraphicsPath> editedGlyphs = {}) {
     if (text.empty()) return;
     FontFamily family(annotationFontFamily);
     if (index != noTextAnnotation) {
@@ -1033,10 +1077,13 @@ inline void applyText(POINT p, const std::wstring &text, Color ink, size_t index
     }
     TextAnnotation annotation;
     try {
-        annotation.glyphs = std::make_shared<GraphicsPath>();
-        if (annotation.glyphs->AddString(text.c_str(), -1, &family, FontStyleRegular, annotationFontSize, PointF(),
-                                         StringFormat::GenericTypographic()) != Ok ||
-            annotation.glyphs->GetBounds(&annotation.bounds) != Ok || annotation.bounds.IsEmptyArea()) return;
+        annotation.glyphs = std::move(editedGlyphs);
+        if (!annotation.glyphs) {
+            annotation.glyphs = std::make_shared<GraphicsPath>();
+            if (annotation.glyphs->AddString(text.c_str(), -1, &family, annotationFontStyle, annotationFontSize,
+                                             PointF(), StringFormat::GenericTypographic()) != Ok) return;
+        }
+        if (annotation.glyphs->GetBounds(&annotation.bounds) != Ok || annotation.bounds.IsEmptyArea()) return;
         annotation.content = std::make_shared<const std::wstring>(text);
         annotation.position = p;
         annotation.ink = ink;
@@ -1061,11 +1108,60 @@ inline void applyText(POINT p, const std::wstring &text) {
     applyText(p, text, annotationColor());
 }
 
+inline std::shared_ptr<GraphicsPath> draftTextGlyphs(HWND input, std::wstring_view text) {
+    if (text.empty() || !state.textFont || IsRectEmpty(&state.view)) return {};
+    RECT format{};
+    SendMessageW(input, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&format));
+    TEXTMETRICW metrics{};
+    HDC dc = GetDC(input);
+    if (!dc) return {};
+    auto previous = SelectObject(dc, state.textFont);
+    const bool measured = GetTextMetricsW(dc, &metrics) != FALSE;
+    if (previous) SelectObject(dc, previous);
+    ReleaseDC(input, dc);
+    if (!measured) return {};
+
+    FontFamily family(annotationFontFamily);
+    const UINT16 em = family.GetEmHeight(annotationFontStyle);
+    if (!em) return {};
+    const float fontSize = float(-state.textFontHeight);
+    const float fontAscent = fontSize * family.GetCellAscent(annotationFontStyle) / em;
+    const int lineCount = int(SendMessageW(input, EM_GETLINECOUNT, 0, 0));
+    auto glyphs = std::make_shared<GraphicsPath>();
+    for (int line = 0; line < lineCount; ++line) {
+        const auto start = SendMessageW(input, EM_LINEINDEX, line, 0);
+        if (start < 0 || size_t(start) >= text.size()) break;
+        const auto next = SendMessageW(input, EM_LINEINDEX, line + 1, 0);
+        auto content = text.substr(size_t(start), next < 0 ? text.size() : size_t(next - start));
+        while (!content.empty() && (content.back() == L'\r' || content.back() == L'\n')) content.remove_suffix(1);
+        if (content.empty()) continue;
+        const float top = format.top + line * metrics.tmHeight + metrics.tmAscent - fontAscent;
+        if (glyphs->AddString(content.data(), int(content.size()), &family, annotationFontStyle, fontSize,
+                              PointF(float(format.left), top), StringFormat::GenericTypographic()) != Ok)
+            return {};
+    }
+    const float sx = float(imageWidth()) / (state.view.right - state.view.left);
+    const float sy = float(imageHeight()) / (state.view.bottom - state.view.top);
+    const float x = (state.textBox.left + textBoxInset - state.view.left) * sx - state.textAnchor.x;
+    const float y = (state.textBox.top + textBoxVerticalInset - state.view.top) * sy - state.textAnchor.y;
+    Matrix transform(sx, 0, 0, sy, x, y);
+    if (glyphs->Transform(&transform) != Ok) return {};
+    return glyphs;
+}
+
 inline void finishTextInput(bool commit) {
     HWND input = state.textInput;
     if (!input) return;
     wchar_t text[1001]{};
-    if (commit) GetWindowTextW(input, text, ARRAYSIZE(text));
+    std::shared_ptr<GraphicsPath> glyphs;
+    if (commit) {
+        const int length = GetWindowTextW(input, text, ARRAYSIZE(text));
+        try {
+            glyphs = draftTextGlyphs(input, std::wstring_view(text, length));
+        } catch (...) {
+            // Keep the existing text conversion available if outline allocation fails.
+        }
+    }
     state.textInput = nullptr;
     state.draggingText = false;
     state.textDragPreview = false;
@@ -1076,15 +1172,49 @@ inline void finishTextInput(bool commit) {
     state.textFontHeight = 0;
     resetTextBackdrop();
     InvalidateRect(state.window, &state.textBox, FALSE);
+    InvalidateRect(state.window, &state.buttons[Clear], FALSE);
     state.textBox = {};
     size_t editing = state.editingText;
     state.editingText = noTextAnnotation;
     if (editing != noTextAnnotation) InvalidateRect(state.window, &state.view, FALSE);
-    if (commit && state.image) applyText(state.textAnchor, text, state.draftInk, editing);
+    if (commit && state.image) applyText(state.textAnchor, text, state.draftInk, editing, std::move(glyphs));
 }
+
+inline void clearCanvasEdits() {
+    if (state.rasterEdited || !state.annotations.empty()) {
+        EditPatch patch;
+        patch.clearsCanvas = true;
+        patch.rasterEdited = state.rasterEdited;
+        if (state.rasterEdited) {
+            patch.image = cloneCanvasImage(*state.originalImage);
+            if (!patch.image) return;
+        }
+        if (!saveEditPatch(std::move(patch))) return;
+        auto &saved = state.undo.back();
+        if (saved.image) state.image.swap(saved.image);
+        state.annotations.swap(saved.annotations);
+        state.rasterEdited = false;
+    }
+    finishTextInput(false);
+    invalidateEdit();
+}
+
+inline HBRUSH textBackdropBrush(HDC dc);
 
 inline LRESULT CALLBACK textInputProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM value,
                                             UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND && wnd == state.textInput) {
+        HDC dc = reinterpret_cast<HDC>(key);
+        if (HBRUSH backdrop = textBackdropBrush(dc)) {
+            RECT area{};
+            POINT origin{};
+            GetClientRect(wnd, &area);
+            SetBrushOrgEx(dc, 0, 0, &origin);
+            FillRect(dc, &area, backdrop);
+            SetBrushOrgEx(dc, origin.x, origin.y, nullptr);
+            return 1;
+        }
+    }
     if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP || msg == WM_KEYDOWN || msg == WM_KEYUP) && isAltKey(key))
         return SendMessageW(state.window, msg, key, value);
     if (msg == WM_MOUSEWHEEL) {
@@ -1141,6 +1271,7 @@ inline void insertText(POINT p, size_t editing = noTextAnnotation) {
     ShowWindow(state.textInput, SW_SHOW);
     SetFocus(state.textInput);
     InvalidateRect(state.window, &state.textBox, FALSE);
+    InvalidateRect(state.window, &state.buttons[Clear], FALSE);
 }
 
 inline void startOCR(bool extract, bool english) {
@@ -1149,11 +1280,13 @@ inline void startOCR(bool extract, bool english) {
     if (!dib) return;
     state.cancel.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!state.cancel.h) { GlobalFree(dib); return; }
-    state.outputTitle = extract ? L"提取文案" : (english ? L"译文 · 英译中" : L"译文 · 中译英");
+    state.outputIsTranslation = !extract;
+    EnableWindow(state.outputCopy, FALSE);
     SetWindowTextW(state.output, L"识别中…");
     state.panelVisible = true;
     layout();
     ShowWindow(state.output, SW_SHOW);
+    ShowWindow(state.outputCopy, SW_SHOWNA);
     InvalidateRect(state.window, nullptr, FALSE);
     try {
         state.worker = std::thread([dib, extract, english, event = state.cancel.h, wnd = state.window] {
@@ -1197,44 +1330,43 @@ inline int swatchAt(POINT p) {
 
 inline int translationItemAt(POINT p) {
     LONG x = p.x - floating_card::shadowInset, y = p.y - floating_card::shadowInset - palettePadding;
-    if (x < palettePadding || x >= translationSize.cx - palettePadding || y < 0 ||
-        y >= translationSize.cy - 2 * palettePadding) return -1;
+    if (x < palettePadding || x >= translationSize().cx - palettePadding || y < 0 ||
+        y >= translationSize().cy - 2 * palettePadding) return -1;
     return y / translationRowHeight;
 }
 
 inline Tool pickerTool(Picker picker) { return picker == Picker::Palette ? ColorPicker : Translate; }
 
 inline bool paintPicker() {
-    SIZE size = state.picker == Picker::Palette ? paletteSize : translationSize;
+    SIZE size = state.picker == Picker::Palette ? paletteSize : translationSize();
     return floating_card::update(state.pickerWindow, state.pickerOrigin, size, [](Graphics &graphics) {
-        SolidBrush highlight(Color(floating_card::hoverShade, floating_card::hoverShade, floating_card::hoverShade));
+        Color textColor;
+        textColor.SetFromCOLORREF(theme::background);
         if (state.picker == Picker::Translation) {
             for (int i = 0; i < int(ARRAYSIZE(translationChoices)); ++i) {
                 LONG y = palettePadding + i * translationRowHeight;
-                RECT r{palettePadding, y, translationSize.cx - palettePadding, y + translationRowHeight};
-                if (i == state.hoveredItem)
-                    floating_card::fillRounded(graphics, highlight, float(r.left), float(r.top),
-                                               float(r.right - r.left), float(r.bottom - r.top), 7);
-                buttonLabel(graphics, translationChoices[i], r, Color(244, 244, 244));
+                RECT r{palettePadding, y, translationSize().cx - palettePadding, y + translationRowHeight};
+                ui_button::paintText(graphics, r, {Color(0, 0, 0, 0), textColor, 7},
+                                     {i == state.hoveredItem}, translationChoices[i]);
             }
             return;
         }
         for (int i = 0; i < int(ARRAYSIZE(palette)); ++i) {
             float x = float(palettePadding + i % paletteColumns * swatchSize);
             float y = float(palettePadding + i / paletteColumns * swatchSize);
-            if (i == state.hoveredItem) {
-                floating_card::fillRounded(graphics, highlight, x + 1, y + 1, swatchSize - 2, swatchSize - 2, 7);
-            }
-            auto color = swatchColor(i);
-            SolidBrush swatch(color);
-            graphics.FillEllipse(&swatch, x + 6, y + 6, 22.0f, 22.0f);
-            if (size_t(i) == state.colorIndex) {
-                int luminance = 54 * color.GetR() + 183 * color.GetG() + 19 * color.GetB();
-                Pen check(luminance > 152 * 256 ? Color(26, 26, 26) : Color(255, 255, 255), 1.5f);
-                check.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-                PointF points[] = {{x + 12, y + 17}, {x + 16, y + 21}, {x + 22, y + 14}};
-                graphics.DrawLines(&check, points, ARRAYSIZE(points));
-            }
+            ui_button::paint(graphics, {x + 1, y + 1, swatchSize - 2, swatchSize - 2},
+                             {Color(0, 0, 0, 0), textColor, 7}, {i == state.hoveredItem}, [&](Color) {
+                auto color = swatchColor(i);
+                SolidBrush swatch(color);
+                graphics.FillEllipse(&swatch, x + 6, y + 6, 22.0f, 22.0f);
+                if (size_t(i) == state.colorIndex) {
+                    int luminance = 54 * color.GetR() + 183 * color.GetG() + 19 * color.GetB();
+                    Pen check(luminance > 152 * 256 ? Color(26, 26, 26) : Color(255, 255, 255), 1.5f);
+                    check.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+                    PointF points[] = {{x + 12, y + 17}, {x + 16, y + 21}, {x + 22, y + 14}};
+                    graphics.DrawLines(&check, points, ARRAYSIZE(points));
+                }
+            });
         }
     });
 }
@@ -1325,7 +1457,7 @@ inline void showPicker(Picker picker) {
     ClientToScreen(state.window, &bottom);
     RECT work = capture_cards::workArea(MonitorFromPoint(bottom, MONITOR_DEFAULTTONEAREST));
     constexpr LONG inset = floating_card::shadowInset;
-    SIZE size = picker == Picker::Palette ? paletteSize : translationSize;
+    SIZE size = picker == Picker::Palette ? paletteSize : translationSize();
     LONG w = size.cx + 2 * inset, h = size.cy + 2 * inset;
     LONG x = std::clamp(bottom.x - w / 2, work.left, std::max(work.left, work.right - w));
     LONG y = bottom.y + 6 - inset;
@@ -1349,12 +1481,15 @@ inline bool enabled(Tool tool) {
     if (tool >= MinimizeWindow) return true;
     if (tool == Undo) return !state.dragging && !state.undo.empty();
     if (tool == Redo) return !state.dragging && !state.redo.empty();
+    if (tool == Clear)
+        return state.image && !state.dragging && !state.draggingText &&
+               (state.rasterEdited || !state.annotations.empty() || state.textInput);
     return tool == Screenshot || tool == Import || tool == ColorPicker ||
            (state.image && (!(tool == Extract || tool == Translate) || !state.worker.joinable()));
 }
 
 inline void activate(Tool tool) {
-    if (tool != Text && tool != ColorPicker && tool < MinimizeWindow) finishTextInput(true);
+    if (tool != Text && tool != ColorPicker && tool != Clear && tool < MinimizeWindow) finishTextInput(true);
     if (!enabled(tool)) return;
     if (drawingTool(tool)) {
         state.tool = tool;
@@ -1370,6 +1505,7 @@ inline void activate(Tool tool) {
     case ColorPicker: showPicker(Picker::Palette); break;
     case Undo: stepHistory(false); break;
     case Redo: stepHistory(true); break;
+    case Clear: clearCanvasEdits(); break;
     case Save: save(); break;
     case MinimizeWindow: ShowWindow(state.window, SW_MINIMIZE); break;
     case MaximizeWindow:
@@ -1384,7 +1520,7 @@ inline void activate(Tool tool) {
             hidePanel();
             ShowWindow(state.window, SW_HIDE);
         } else {
-            MessageBoxW(state.window, L"无法生成编辑后的截图。", L"SCREEN", MB_ICONWARNING);
+            toast::show(state.window, L"无法生成编辑后的截图。", toast::Kind::Error);
         }
         break;
     }
@@ -1405,8 +1541,7 @@ inline bool handleHistoryShortcut(const MSG &message) {
 
 inline void paintCanvasImage(Graphics &graphics, POINT offset = {}) {
     RECT r = state.view, visible{};
-    const RECT viewport = canvasViewport();
-    if (!IntersectRect(&visible, &r, &viewport)) return;
+    if (!IntersectRect(&visible, &r, &state.canvas)) return;
     OffsetRect(&r, offset.x, offset.y);
     OffsetRect(&visible, offset.x, offset.y);
     RECT clip = state.canvas;
@@ -1456,7 +1591,8 @@ inline HBRUSH textBackdropBrush(HDC dc) {
     HBITMAP backdropBitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
     auto previous = backdropBitmap ? SelectObject(layer, backdropBitmap) : nullptr;
     if (previous) {
-        fill(layer, area, 30);
+        paintCanvasBackground(layer, area, {state.canvas.left - state.textBox.left - textBoxInset,
+                                            state.canvas.top - state.textBox.top - textBoxVerticalInset});
         {
             Graphics graphics(layer);
             graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -1495,27 +1631,37 @@ inline void paintTextDragPreview(Graphics &graphics) {
 }
 
 inline void paint(HDC dc, RECT client) {
-    fill(dc, client, windowShade);
-    fill(dc, state.canvas, 30);
-    fill(dc, {0, state.toolbarBottom - 1, client.right, state.toolbarBottom}, 57);
-    fill(dc, {0, client.bottom - footerHeight, client.right, client.bottom - footerHeight + 1}, 57);
+    fill(dc, client, theme::background);
+    paintCanvasBackground(dc, {client.left, state.canvas.top, client.right, client.bottom},
+                          {state.canvas.left, state.canvas.top});
     if (state.logo)
         DrawIconEx(dc, 13, (toolbarHeight - 24) / 2, state.logo, 24, 24, 0, nullptr, DI_NORMAL);
     Graphics graphics(dc);
-    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+    graphics.SetSmoothingMode(SmoothingModeHighQuality);
     graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
     graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    Pen divider(Color(63, 63, 63));
+    Color primary, background, canvasBackground;
+    primary.SetFromCOLORREF(theme::primary);
+    background.SetFromCOLORREF(theme::background);
+    canvasBackground.SetFromCOLORREF(theme::canvasBackground);
+    Pen divider(Color(35, primary.GetR(), primary.GetG(), primary.GetB()));
     const Tool shownTool = state.panning || panModifierHeld() ? Pan : state.tool;
     for (auto group : toolGroups) {
         const RECT first = state.buttons[group.first], last = state.buttons[group.last];
-        SolidBrush rail(Color(37, 37, 37));
-        roundedToolbarRect(graphics, rail, float(first.left - groupPadding), float(first.top - 3),
-                           float(last.right - first.left + 2 * groupPadding), float(toolSize + 6));
+        const RectF bounds(float(first.left - groupPadding), float(first.top - groupVerticalPadding),
+                           float(last.right - first.left + 2 * groupPadding),
+                           float(toolSize + 2 * groupVerticalPadding));
+        SolidBrush rail(canvasBackground);
+        ui_button::fillCapsule(graphics, rail, bounds.X, bounds.Y, bounds.Width, bounds.Height);
         for (int i = group.first; i < group.last; ++i) {
             float x = state.buttons[i].right + 0.5f;
             graphics.DrawLine(&divider, x, float(first.top + 8), x, float(first.bottom - 8));
         }
+    }
+    for (Tool tool : {Save, Done}) {
+        const RECT r = state.buttons[tool];
+        ui_button::paintButtonShadow(graphics, {float(r.left), float(r.top), float(r.right - r.left),
+                                     float(r.bottom - r.top)}, primary);
     }
     for (int i = Screenshot; i < ToolCount; ++i) {
         auto tool = static_cast<Tool>(i);
@@ -1523,62 +1669,54 @@ inline void paint(HDC dc, RECT client) {
         bool active = (state.image && drawingTool(tool) && shownTool == tool) ||
                       (state.picker != Picker::None && tool == pickerTool(state.picker));
         bool usable = enabled(tool);
-        bool filled = usable && (active || tool == Done);
-        if (filled || tool == Save || tool == Done || (usable && state.hovered == i)) {
-            SolidBrush background(filled ? (state.pressed == i ? Color(207, 207, 207) : Color(240, 240, 240))
-                                          : !usable ? Color(34, 34, 34)
-                                          : (state.pressed == i ? Color(76, 76, 76)
-                                                               : (state.hovered == i ? Color(60, 60, 60) : Color(42, 42, 42))));
-            roundedToolbarRect(graphics, background, float(r.left), float(r.top), float(r.right - r.left),
-                               float(r.bottom - r.top));
-        }
-        Color ink = !usable ? Color(109, 109, 109) : filled ? Color(22, 22, 22) : Color(235, 235, 235);
+        const bool hovered = usable && state.hovered == i;
+        const ui_button::State interaction{hovered, hovered && state.pressed == i, usable};
         if (tool == Save || tool == Done) {
-            buttonLabel(graphics, labels[i], r, ink);
-        } else {
-            auto saved = graphics.Save();
+            const bool done = tool == Done;
+            ui_button::paintText(graphics, r, {done ? primary : background, done ? background : primary},
+                                 interaction, done ? doneButtonText : saveButtonText, FontStyleRegular);
+            continue;
+        }
+        ui_button::paint(graphics, ui_button::bounds(r), {active ? primary : Color(0, 0, 0, 0),
+                                                        active ? background : primary}, interaction, [&](Color ink) {
             constexpr float glyphScale = 0.8f;
             const float glyphWidth = (tool == ColorPicker ? pickerIconWidth : 20) * glyphScale;
             graphics.TranslateTransform((r.left + r.right - glyphWidth) / 2,
                                          (r.top + r.bottom - 20 * glyphScale) / 2);
             graphics.ScaleTransform(glyphScale, glyphScale);
             icon(graphics, tool, ink);
-            graphics.Restore(saved);
-        }
+        });
     }
     if (state.image && !IsRectEmpty(&state.view)) {
         paintCanvasImage(graphics);
         const auto zoom = state.zoomButton;
-        const bool active = state.zoomHot || state.zoomPressed;
-        SolidBrush rail(state.zoomPressed ? Color(207, 207, 207) :
-                        active ? Color(76, 76, 76) : Color(37, 37, 37));
-        roundedToolbarRect(graphics, rail, float(zoom.left), float(zoom.top),
-                           float(zoom.right - zoom.left), float(zoom.bottom - zoom.top));
+        ui_button::paintButtonShadow(graphics, ui_button::bounds(zoom), primary);
+        ui_button::paintText(graphics, zoom, {canvasBackground, primary},
+                             {state.zoomHot, state.zoomPressed}, zoomButtonText().c_str());
         const auto footerTextState = graphics.Save();
         graphics.SetPixelOffsetMode(PixelOffsetModeDefault);
         graphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
         constexpr float footerFontSize = 13;
         const float footerTop = float(zoom.top), footerTextHeight = float(zoom.bottom - zoom.top);
-        const auto ratio = std::to_wstring(std::max(1L, std::lround(state.viewScale * 100))) + L"%";
-        label(graphics, ratio.c_str(), {float(zoom.left), footerTop, float(zoom.right - zoom.left), footerTextHeight},
-              footerFontSize, state.zoomPressed ? Color(22, 22, 22) : Color(235, 235, 235), StringAlignmentCenter);
         auto info = std::to_wstring(imageWidth()) + L" × " + std::to_wstring(imageHeight()) + L" px";
         label(graphics, info.c_str(), {float(zoom.right + footerInset), footerTop, 150, footerTextHeight},
-              footerFontSize, Color(170, 170, 170));
-        const float footerRight = float(client.right - footerInset);
+              footerFontSize, primary);
+        const float footerRight = float(state.canvas.right - footerInset);
         label(graphics, labels[shownTool], {footerRight - 130, footerTop, 130, footerTextHeight},
-              footerFontSize, Color(170, 170, 170), StringAlignmentFar);
+              footerFontSize, primary, StringAlignmentFar);
         graphics.Restore(footerTextState);
     } else {
         label(graphics, L"截取屏幕或导入图片开始编辑",
               {float(state.canvas.left), float(state.canvas.top), float(state.canvas.right - state.canvas.left),
-               float(state.canvas.bottom - state.canvas.top)}, 17, Color(195, 195, 195), StringAlignmentCenter);
+               float(state.canvas.bottom - state.canvas.top)}, 17, primary, StringAlignmentCenter);
     }
     if (state.textInput) {
         const auto r = state.textBox;
-        const float x = float(r.left) + 2, y = float(r.top) + 2;
-        const float w = float(r.right - r.left) - 4, h = float(r.bottom - r.top) - 4;
-        constexpr float diameter = 16;
+        constexpr float handleRadius = 4.5f;
+        constexpr float sideInset = 6;
+        const float x = float(r.left) + sideInset, y = float(r.top) + 2;
+        const float w = float(r.right - r.left) - 2 * sideInset, h = float(r.bottom - r.top) - 4;
+        constexpr float diameter = 8;
         GraphicsPath frame;
         frame.AddArc(x, y, diameter, diameter, 180, 90);
         frame.AddArc(x + w - diameter, y, diameter, diameter, 270, 90);
@@ -1588,24 +1726,32 @@ inline void paint(HDC dc, RECT client) {
         const auto saved = graphics.Save();
         graphics.SetSmoothingMode(SmoothingModeHighQuality);
         graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-        Pen accent(state.draftInk, 3.0f);
+        const Color ink = state.draftInk;
+        Pen accent(Color(210, ink.GetR(), ink.GetG(), ink.GetB()), 2.0f);
         graphics.DrawPath(&accent, &frame);
+        SolidBrush handle(ink);
+        Pen handleEdge(background, 1.5f);
+        const float centerY = y + h / 2;
+        for (float centerX : {x, x + w}) {
+            const RectF dot(centerX - handleRadius, centerY - handleRadius, 2 * handleRadius, 2 * handleRadius);
+            graphics.FillEllipse(&handle, dot);
+            graphics.DrawEllipse(&handleEdge, dot);
+        }
         graphics.Restore(saved);
         if (state.textDragPreview) paintTextDragPreview(graphics);
     }
     if (state.panelVisible) {
         auto r = state.panel;
-        Color surface;
-        surface.SetFromCOLORREF(translation_panel::background);
-        SolidBrush dark(surface);
-        graphics.FillRectangle(&dark, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top));
+        SolidBrush surface(canvasBackground);
+        graphics.FillRectangle(&surface, ui_button::bounds(r));
         graphics.DrawLine(&divider, int(r.left), int(r.top), int(r.left), int(r.bottom));
-        label(graphics, state.outputTitle.c_str(),
-              {float(r.left + translation_panel::panelPadding), float(r.top), 250, translation_panel::panelHeaderHeight},
-              15, Color(240, 240, 240));
-        RECT close = state.panelClose;
-        label(graphics, L"×", {float(close.left), float(close.top), 30, 30},
-              20, Color(220, 220, 220), StringAlignmentCenter);
+        const auto close = ui_button::bounds(state.panelClose);
+        ui_button::paint(graphics, close, {Color(0, 0, 0, 0), primary}, {state.panelCloseHot}, [&](Color ink) {
+            Pen cross(ink, 1.8f);
+            const float x = close.X + close.Width / 2, y = close.Y + close.Height / 2;
+            graphics.DrawLine(&cross, x - 6, y - 6, x + 6, y + 6);
+            graphics.DrawLine(&cross, x + 6, y - 6, x - 6, y + 6);
+        });
         state.outputScroll.paint(graphics);
     }
 }
@@ -1657,7 +1803,7 @@ inline void paintWindowShadow(POINT position, int w, int h) {
         constexpr int edge = shadowSpread + radius;
         auto shadowAlpha = [](float distance) {
             float amount = std::clamp(1.0f - distance / shadowSpread, 0.0f, 1.0f);
-            return DWORD(std::lround(94 * amount * amount));
+            return DWORD(std::lround(52 * amount * amount));
         };
         for (int y = 0; y < size.cy; ++y) {
             auto row = static_cast<DWORD *>(storage) + size_t(y) * size.cx;
@@ -1675,13 +1821,16 @@ inline void paintWindowShadow(POINT position, int w, int h) {
             for (int x = 0; x < radius; ++x) {
                 DWORD coverage = capture_cards::roundedCornerAlpha(x, y, w, h);
                 if (!coverage || coverage == 255) continue;
-                DWORD ink = (windowShade * coverage + 127) / 255;
+                constexpr COLORREF background = theme::background;
+                const DWORD red = ((background & 255) * coverage + 127) / 255;
+                const DWORD green = (((background >> 8) & 255) * coverage + 127) / 255;
+                const DWORD blue = (((background >> 16) & 255) * coverage + 127) / 255;
                 for (int cornerY : {y, h - 1 - y}) {
                     auto row = static_cast<DWORD *>(storage) + size_t(cornerY + shadowSpread - shadowDrop) * size.cx;
                     for (int cornerX : {x, w - 1 - x}) {
                         auto &pixel = row[cornerX + shadowSpread];
                         DWORD alpha = coverage + ((pixel >> 24) * (255 - coverage) + 127) / 255;
-                        pixel = (alpha << 24) | (ink * 0x010101);
+                        pixel = (alpha << 24) | (red << 16) | (green << 8) | blue;
                     }
                 }
             }
@@ -1797,14 +1946,7 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         break;
     case WM_NCPAINT: return 0;
     case WM_NCACTIVATE: return TRUE;
-    case WM_NCCALCSIZE:
-        if (key && IsZoomed(wnd)) {
-            RECT &bounds = reinterpret_cast<NCCALCSIZE_PARAMS *>(value)->rgrc[0];
-            MONITORINFO info{sizeof(info)};
-            if (GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &info))
-                bounds = info.rcWork;
-        }
-        return 0;
+    case WM_NCCALCSIZE: return 0;
     case WM_NCHITTEST: return windowHitTest(wnd, p);
     case WM_NCLBUTTONDOWN:
         if (isResizeEdge(key)) {
@@ -1815,9 +1957,16 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
             return 0;
         }
         break;
-    case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO *>(value)->ptMinTrackSize = {minimumWindowWidth, minimumWindowHeight};
+    case WM_GETMINMAXINFO: {
+        auto &limits = *reinterpret_cast<MINMAXINFO *>(value);
+        limits.ptMinTrackSize = {minimumWindowWidth, minimumWindowHeight};
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST), &info)) {
+            limits.ptMaxPosition = {info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top};
+            limits.ptMaxSize = {info.rcWork.right - info.rcWork.left, info.rcWork.bottom - info.rcWork.top};
+        }
         return 0;
+    }
     case WM_WINDOWPOSCHANGED: {
         LRESULT result = DefWindowProcW(wnd, message, key, value);
         if (wnd == state.window) {
@@ -1854,7 +2003,20 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         EndPaint(wnd, &ps);
         return 0;
     }
+    case WM_DRAWITEM: {
+        const auto &item = *reinterpret_cast<const DRAWITEMSTRUCT *>(value);
+        if (item.hwndItem == state.outputCopy) {
+            translation_panel::drawCopyButton(item);
+            return TRUE;
+        }
+        break;
+    }
     case WM_COMMAND:
+        if (state.outputCopy && reinterpret_cast<HWND>(value) == state.outputCopy &&
+            HIWORD(key) == BN_CLICKED && IsWindowEnabled(state.outputCopy)) {
+            translation_panel::copyBody(state.output);
+            return 0;
+        }
         if (HIWORD(key) == EN_CHANGE && state.textInput && reinterpret_cast<HWND>(value) == state.textInput)
             layoutTextInput();
         return 0;
@@ -1886,11 +2048,13 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         ScreenToClient(wnd, &cursor);
         int i = hitTool(cursor);
         LPCWSTR style = IDC_ARROW;
-        if (state.panning || ((state.tool == Pan || panModifierHeld()) && canPan() && PtInRect(&state.canvas, cursor)))
+        if (state.panning)
             style = IDC_SIZEALL;
         else if ((i >= 0 && enabled(static_cast<Tool>(i))) || (state.panelVisible && PtInRect(&state.panelClose, cursor)) ||
             (canZoom() && PtInRect(&state.zoomButton, cursor)))
             style = IDC_HAND;
+        else if ((state.tool == Pan || panModifierHeld()) && canPan() && PtInRect(&state.canvas, cursor))
+            style = IDC_SIZEALL;
         else if (state.draggingText ||
                  (state.textInput && reinterpret_cast<HWND>(key) == wnd && PtInRect(&state.textBox, cursor)) ||
                  (!state.textInput && textAnnotationAt(cursor) != noTextAnnotation))
@@ -1948,10 +2112,15 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
             InvalidateRect(wnd, &state.view, FALSE);
         } else {
             const bool zoomHot = canZoom() && PtInRect(&state.zoomButton, p);
+            const bool closeHot = state.panelVisible && PtInRect(&state.panelClose, p);
             int i = hitTool(p);
-            if (state.zoomHot != zoomHot || i != state.hovered) {
+            if (state.zoomHot != zoomHot || state.panelCloseHot != closeHot || i != state.hovered) {
                 TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
                 TrackMouseEvent(&event);
+            }
+            if (state.panelCloseHot != closeHot) {
+                state.panelCloseHot = closeHot;
+                InvalidateRect(wnd, &state.panelClose, FALSE);
             }
             if (state.zoomHot != zoomHot) {
                 state.zoomHot = zoomHot;
@@ -1967,6 +2136,10 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         }
         return 0;
     case WM_MOUSELEAVE:
+        if (state.panelCloseHot) {
+            state.panelCloseHot = false;
+            InvalidateRect(wnd, &state.panelClose, FALSE);
+        }
         if (state.zoomHot) {
             state.zoomHot = false;
             InvalidateRect(wnd, &state.zoomButton, FALSE);
@@ -1977,15 +2150,15 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         }
         return 0;
     case WM_LBUTTONDOWN: {
-        if ((state.tool == Pan || panModifierHeld()) && PtInRect(&state.canvas, p)) {
-            if (canPan()) beginCanvasPan(p);
-            return 0;
-        }
         if (state.panelVisible && state.outputScroll.press(wnd, p)) return 0;
         if (canZoom() && PtInRect(&state.zoomButton, p)) {
             state.zoomPressed = true;
             SetCapture(wnd);
             InvalidateRect(wnd, &state.zoomButton, FALSE);
+            return 0;
+        }
+        if ((state.tool == Pan || panModifierHeld()) && PtInRect(&state.canvas, p)) {
+            if (canPan()) beginCanvasPan(p);
             return 0;
         }
         if (state.textInput && PtInRect(&state.textBox, p)) {
@@ -2162,12 +2335,14 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
             result.swap(state.outputText);
         }
         if (state.panelVisible && accepted) {
+            if (state.outputIsTranslation) translation_panel::removeTranslationHeading(result);
             std::wstring lines;
             for (size_t i = 0; i < result.size(); ++i) {
                 if (result[i] == L'\n' && (i == 0 || result[i - 1] != L'\r')) lines += L'\r';
                 lines += result[i];
             }
             SetWindowTextW(state.output, lines.empty() ? L"无法获取识别结果。" : lines.c_str());
+            EnableWindow(state.outputCopy, !lines.empty());
         }
         InvalidateRect(wnd, nullptr, FALSE);
         return 0;
@@ -2215,7 +2390,9 @@ inline bool create(HINSTANCE app, Hooks hooks) {
                                   L"STATIC", nullptr, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, app, nullptr);
     state.outputFont = translation_panel::createBodyFont();
     state.output = translation_panel::createBody(state.window, app, state.outputFont);
-    if (!state.output || !state.outputScroll.attach(state.output, state.outputFont, &state.panel)) return false;
+    state.outputCopy = translation_panel::createCopyButton(state.window, app);
+    ShowWindow(state.outputCopy, SW_HIDE);
+    if (!state.output || !state.outputCopy || !state.outputScroll.attach(state.output, state.outputFont, &state.panel)) return false;
     WNDCLASSW pickerClass{};
     pickerClass.hInstance = app;
     pickerClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -2260,6 +2437,7 @@ inline void shutdown() {
     state.cancel.close();
     clearGestureRaster();
     state.image.reset();
+    state.originalImage.reset();
     state.preview.reset();
     if (state.window) DestroyWindow(state.window);
     if (state.outputFont) DeleteObject(state.outputFont);

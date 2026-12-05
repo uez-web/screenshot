@@ -1,14 +1,14 @@
 #pragma once
+#include "ui_button.h"
 #include <richedit.h>
 
 namespace translation_panel {
 constexpr UINT dismiss = WM_APP + 13;
 constexpr UINT changeDirection = WM_APP + 12;
-constexpr COLORREF background = theme::surface;
-constexpr COLORREF bodyInk = theme::body;
-constexpr COLORREF headingInk = theme::white;
+constexpr COLORREF background = theme::canvasBackground;
+constexpr COLORREF bodyInk = theme::primary;
 constexpr LONG minimumHeight = 300;
-HWND window, content, direction, closeButton;
+HWND window, content, direction, closeButton, copyButton;
 HFONT font;
 HBRUSH brush;
 bool english = true;
@@ -27,24 +27,101 @@ constexpr int panelHeaderHeight = 45;
 constexpr int bodyFontSize = 16;
 constexpr int gutterWidth = 14;
 
+inline bool copyText(HWND owner, const std::wstring &value) {
+    // CF_UNICODETEXT uses CRLF between lines.
+    std::wstring normalized;
+    for (size_t i = 0; i < value.size(); ++i) {
+        wchar_t ch = value[i];
+        if (ch == L'\n' && (i == 0 || value[i - 1] != L'\r')) normalized += L'\r';
+        normalized += ch;
+        if (ch == L'\r' && (i + 1 == value.size() || value[i + 1] != L'\n')) normalized += L'\n';
+    }
+    size_t bytes = (normalized.size() + 1) * sizeof(wchar_t);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    auto dest = data ? GlobalLock(data) : nullptr;
+    if (!dest) {
+        if (data) GlobalFree(data);
+        return false;
+    }
+    memcpy(dest, normalized.c_str(), bytes);
+    GlobalUnlock(data);
+    bool copied = false;
+    if (OpenClipboard(owner)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(data);
+    return copied;
+}
+
+constexpr int copyButtonId = 3;
+constexpr int headerButtonSize = 32;
+
+inline HWND createCopyButton(HWND parent, HINSTANCE app) {
+    HWND button = CreateWindowW(L"BUTTON", L"复制文案", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_OWNERDRAW,
+                                0, 0, 0, 0, parent, reinterpret_cast<HMENU>(INT_PTR(copyButtonId)), app, nullptr);
+    ui_button::trackNativeButton(button);
+    return button;
+}
+
+inline void copyBody(HWND body) {
+    const int length = GetWindowTextLengthW(body);
+    if (!length) return;
+    std::wstring value(size_t(length) + 1, L'\0');
+    value.resize(GetWindowTextW(body, value.data(), length + 1));
+    if (value.empty()) return;
+    HWND root = GetAncestor(body, GA_ROOT);
+    const bool copied = copyText(root, value);
+    toast::show(root, copied ? L"文案已复制。" : L"无法复制文案，请重试。",
+                copied ? toast::Kind::Success : toast::Kind::Error);
+}
+
+inline void drawCopyButton(const DRAWITEMSTRUCT &item) {
+    SetDCBrushColor(item.hDC, background);
+    FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    {
+        Gdiplus::Graphics graphics(item.hDC);
+        Gdiplus::Color ink;
+        ink.SetFromCOLORREF(bodyInk);
+        const auto bounds = ui_button::bounds(item.rcItem);
+        ui_button::paint(graphics, bounds, {Gdiplus::Color(0, 0, 0, 0), ink}, ui_button::nativeState(item),
+                         [&](Gdiplus::Color color) {
+            Gdiplus::Pen pen(color, 1.6f);
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+            const float x = bounds.X + bounds.Width / 2, y = bounds.Y + bounds.Height / 2;
+            const Gdiplus::PointF back[] = {{x - 6, y + 4}, {x - 6, y - 7}, {x + 3, y - 7}};
+            graphics.DrawLines(&pen, back, ARRAYSIZE(back));
+            graphics.DrawRectangle(&pen, x - 3, y - 4, 9.0f, 11.0f);
+        });
+    }
+    if (item.itemState & ODS_FOCUS) DrawFocusRect(item.hDC, &item.rcItem);
+}
+
+inline void removeTranslationHeading(std::wstring &result) {
+    if (result.compare(0, 4, L"译文\r\n") == 0) result.erase(0, 4);
+    else if (result.compare(0, 3, L"译文\n") == 0) result.erase(0, 3);
+}
+
 inline HFONT createBodyFont(){
     return CreateFontW(-bodyFontSize,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
                        CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
 }
 
-inline HWND createBody(HWND parent,HINSTANCE app,HFONT bodyFont){
+inline HWND createBody(HWND parent,HINSTANCE app,HFONT bodyFont,
+                       COLORREF textColor=bodyInk,COLORREF backgroundColor=background){
     static HMODULE richEdit=LoadLibraryW(L"Msftedit.dll");
     if(!richEdit || !bodyFont)return nullptr;
     HWND edit=CreateWindowW(MSFTEDIT_CLASS,L"",WS_CHILD|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,
                             0,0,0,0,parent,nullptr,app,nullptr);
     if(!edit)return nullptr;
     SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(bodyFont),FALSE);
-    SendMessageW(edit,EM_SETBKGNDCOLOR,0,background);
+    SendMessageW(edit,EM_SETBKGNDCOLOR,0,backgroundColor);
     SendMessageW(edit,EM_SETTARGETDEVICE,0,0);
     CHARFORMAT2W style{};
     style.cbSize=sizeof(style);
     style.dwMask=CFM_COLOR;
-    style.crTextColor=bodyInk;
+    style.crTextColor=textColor;
     SendMessageW(edit,EM_SETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&style));
     return edit;
 }
@@ -88,7 +165,9 @@ struct TextScroll {
         if(!scroll.maxLine)return;
         const auto saved=graphics.Save();
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::SolidBrush ink(Gdiplus::Color(51,255,255,255));
+        Gdiplus::Color color;
+        color.SetFromCOLORREF(bodyInk);
+        Gdiplus::SolidBrush ink(Gdiplus::Color(51, color.GetR(), color.GetG(), color.GetB()));
         Gdiplus::GraphicsPath pill;
         const auto r=scroll.thumb;
         const float diameter=float(r.right-r.left);
@@ -228,7 +307,8 @@ void position(RECT selected,RECT tools,bool full) {
         SetWindowPos(window,HWND_TOPMOST,r.left,r.top,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 
-void setText(const std::wstring &value){
+void setText(std::wstring value, bool canCopy = true){
+    if (!extracting) removeTranslationHeading(value);
     text.clear();
     // Rich Edit counts a paragraph break as one character in selection ranges.
     for(size_t i=0;i<value.size();++i){
@@ -238,19 +318,7 @@ void setText(const std::wstring &value){
     }
     SendMessageW(content,WM_SETREDRAW,FALSE,0);
     SetWindowTextW(content,text.c_str());measuredWidth=0;
-    CHARFORMAT2W style{};
-    style.cbSize=sizeof(style);
-    style.dwMask=CFM_BOLD|CFM_COLOR;
-    style.crTextColor=bodyInk;
-    SendMessageW(content,EM_SETSEL,0,-1);
-    SendMessageW(content,EM_SETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&style));
-    style.dwEffects=CFE_BOLD;
-    style.crTextColor=headingInk;
-    auto heading=[&](size_t start,size_t length){
-        SendMessageW(content,EM_SETSEL,start,start+length);
-        SendMessageW(content,EM_SETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&style));
-    };
-    if(!extracting && text.compare(0,3,L"译文\r")==0)heading(0,2);
+    EnableWindow(copyButton, canCopy && !text.empty());
     SendMessageW(content,EM_SETSEL,0,0);SendMessageW(content,EM_SCROLLCARET,0,0);
     SendMessageW(content,WM_SETREDRAW,TRUE,0);
     InvalidateRect(content,nullptr,FALSE);
@@ -263,6 +331,7 @@ void clear() {
         SetWindowTextW(content, L"");
         SendMessageW(content, EM_EMPTYUNDOBUFFER, 0, 0);
     }
+    EnableWindow(copyButton, FALSE);
     std::wstring().swap(text);
     measuredWidth = measuredHeight = 0;
 }
@@ -274,13 +343,17 @@ LRESULT CALLBACK proc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
         font=createBodyFont();
         direction=CreateWindowW(L"BUTTON",L"切换翻译方向",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,wnd,(HMENU)1,nullptr,nullptr);
         closeButton=CreateWindowW(L"BUTTON",L"关闭面板",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,wnd,(HMENU)2,nullptr,nullptr);
+        copyButton = createCopyButton(wnd, GetModuleHandleW(nullptr));
+        ui_button::trackNativeButton(direction);
+        ui_button::trackNativeButton(closeButton);
         content=createBody(wnd,GetModuleHandleW(nullptr),font);
-        if(!content || !direction || !closeButton || !scrollbar.attach(content,font))return -1;
+        if(!content || !direction || !closeButton || !copyButton || !scrollbar.attach(content,font))return -1;
         ShowWindow(content,SW_SHOWNA);
         return 0;
     }
     case WM_SIZE:{
         int w=LOWORD(lp),h=HIWORD(lp);
+        MoveWindow(copyButton, panelPadding, 7, headerButtonSize, headerButtonSize, TRUE);
         MoveWindow(direction,w-140,4,92,32,TRUE);MoveWindow(closeButton,w-44,1,38,38,TRUE);
         const RECT body=bodyBounds({0,0,w,h});
         MoveWindow(content,body.left,body.top,std::max(1L,body.right-body.left),std::max(1L,body.bottom-body.top),TRUE);
@@ -289,9 +362,7 @@ LRESULT CALLBACK proc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     case WM_PAINT:{
-        PAINTSTRUCT ps;auto dc=BeginPaint(wnd,&ps);FillRect(dc,&ps.rcPaint,brush);SelectObject(dc,font);
-        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(245,245,245));RECT title{panelPadding,0,135,40};
-        DrawTextW(dc,extracting?L"提取文案":L"离线翻译",-1,&title,DT_SINGLELINE|DT_VCENTER);
+        PAINTSTRUCT ps;auto dc=BeginPaint(wnd,&ps);FillRect(dc,&ps.rcPaint,brush);
         {
             Gdiplus::Graphics graphics(dc);
             scrollbar.paint(graphics);
@@ -304,29 +375,37 @@ LRESULT CALLBACK proc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CAPTURECHANGED: scrollbar.grabOffset=-1;return 0;
     case WM_DRAWITEM:{
         auto item=reinterpret_cast<DRAWITEMSTRUCT*>(lp);auto dc=item->hDC;
-        FillRect(dc,&item->rcItem,brush);SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);
-        SetTextColor(dc,item->CtlID==1?theme::white:theme::body);
+        if (item->hwndItem == copyButton) { drawCopyButton(*item); return TRUE; }
+        FillRect(dc, &item->rcItem, brush);
+        Gdiplus::Graphics graphics(dc);
+        Gdiplus::Color ink;
+        ink.SetFromCOLORREF(bodyInk);
+        const ui_button::Style style{Gdiplus::Color(0, 0, 0, 0), ink};
+        const auto interaction = ui_button::nativeState(*item);
         if (item->CtlID == 1) {
-            DrawTextW(dc,english?L"英 → 中 ⇄":L"中 → 英 ⇄",-1,&item->rcItem,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            ui_button::paintText(graphics, item->rcItem, style, interaction,
+                                 english ? L"? ? ? ?" : L"? ? ? ?");
         } else {
-            Gdiplus::Graphics graphics(dc);
-            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            Gdiplus::Pen pen(Gdiplus::Color(255,245,245,245),1.8f);
-            pen.SetLineCap(Gdiplus::LineCapRound,Gdiplus::LineCapRound,Gdiplus::DashCapRound);
-            int x=(item->rcItem.left+item->rcItem.right)/2, y=(item->rcItem.top+item->rcItem.bottom)/2;
-            graphics.DrawLine(&pen,x-7,y-7,x+7,y+7);
-            graphics.DrawLine(&pen,x+7,y-7,x-7,y+7);
+            ui_button::paint(graphics, ui_button::bounds(item->rcItem), style, interaction, [&](Gdiplus::Color color) {
+                Gdiplus::Pen pen(color, 1.8f);
+                pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+                int x=(item->rcItem.left+item->rcItem.right)/2, y=(item->rcItem.top+item->rcItem.bottom)/2;
+                graphics.DrawLine(&pen,x-7,y-7,x+7,y+7);
+                graphics.DrawLine(&pen,x+7,y-7,x-7,y+7);
+            });
         }
         if(item->itemState&ODS_FOCUS)DrawFocusRect(dc,&item->rcItem);
         return TRUE;
     }
     case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:{
-        auto dc=reinterpret_cast<HDC>(wp);SetBkColor(dc,background);SetTextColor(dc,theme::body);
+        auto dc=reinterpret_cast<HDC>(wp);SetBkColor(dc,background);SetTextColor(dc,bodyInk);
         return reinterpret_cast<LRESULT>(brush);
     }
     case WM_COMMAND:
         if(!extracting && LOWORD(wp)==1 && HIWORD(wp)==BN_CLICKED){english=!english;SendMessageW(GetWindow(wnd,GW_OWNER),changeDirection,0,0);}
         else if(LOWORD(wp)==2)SendMessageW(wnd,WM_CLOSE,0,0);
+        else if(reinterpret_cast<HWND>(lp) == copyButton && HIWORD(wp) == BN_CLICKED && IsWindowEnabled(copyButton))
+            copyBody(content);
         return 0;
     case WM_MOUSEWHEEL: return SendMessageW(content,msg,wp,lp);
     case WM_CLOSE: SendMessageW(GetWindow(wnd,GW_OWNER),dismiss,0,0);return 0;

@@ -38,5 +38,4 @@ BEGIN
     LTEXT "开机自启", 306, 79, 259, 120, 19
     LTEXT "登录 Windows 后，在托盘启动 SCREEN。", 307, 79, 278, 245, 16
     PUSHBUTTON "自启已关闭", 308, 340, 258, 96, 24, BS_OWNERDRAW
-    LTEXT "", 309, 79, 297, 357, 18
 END

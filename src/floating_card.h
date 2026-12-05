@@ -18,11 +18,11 @@ inline void fillRounded(Gdiplus::Graphics &graphics, const Gdiplus::Brush &brush
     graphics.FillPath(&brush, &path);
 }
 
-inline DWORD shadowAlpha(float x, float y, SIZE body) {
+inline DWORD shadowAlpha(float x, float y, SIZE body, float corner = radius) {
     auto layer = [&](float spread, float drop, float maximum) {
-        float dx = std::max(0.f, std::abs(x - body.cx / 2.f) - body.cx / 2.f + radius);
-        float dy = std::max(0.f, std::abs(y - body.cy / 2.f - drop) - body.cy / 2.f + radius);
-        float distance = std::max(0.f, std::hypot(dx, dy) - radius);
+        float dx = std::max(0.f, std::abs(x - body.cx / 2.f) - body.cx / 2.f + corner);
+        float dy = std::max(0.f, std::abs(y - body.cy / 2.f - drop) - body.cy / 2.f + corner);
+        float distance = std::max(0.f, std::hypot(dx, dy) - corner);
         float coverage = std::max(0.f, 1.f - distance / spread);
         return maximum * coverage * coverage;
     };
@@ -31,7 +31,9 @@ inline DWORD shadowAlpha(float x, float y, SIZE body) {
 }
 
 template <typename Painter>
-bool update(HWND wnd, POINT position, SIZE body, Painter paintContent) {
+bool update(HWND wnd, POINT position, SIZE body, Painter paintContent,
+            Gdiplus::Color background = Gdiplus::Color(surfaceShade, surfaceShade, surfaceShade),
+            bool shadow = true, float corner = radius) {
     SIZE size{body.cx + 2 * shadowInset, body.cy + 2 * shadowInset};
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
@@ -42,18 +44,24 @@ bool update(HWND wnd, POINT position, SIZE body, Painter paintContent) {
     bool updated = false;
     if (previous && storage) {
         auto buffer = static_cast<DWORD *>(storage);
-        for (int y = 0; y < size.cy; ++y)
-            for (int x = 0; x < size.cx; ++x)
-                buffer[size_t(y) * size.cx + x] = shadowAlpha(x - shadowInset + 0.5f,
-                                                             y - shadowInset + 0.5f, body) << 24;
+        if (shadow) {
+            for (int y = 0; y < size.cy; ++y)
+                for (int x = 0; x < size.cx; ++x)
+                    buffer[size_t(y) * size.cx + x] = shadowAlpha(x - shadowInset + 0.5f,
+                                                                 y - shadowInset + 0.5f, body, corner) << 24;
+        } else {
+            std::fill_n(buffer, size_t(size.cx) * size.cy, DWORD{});
+        }
         {
             Gdiplus::Bitmap surface(size.cx, size.cy, size.cx * 4, PixelFormat32bppPARGB,
                                     static_cast<BYTE *>(storage));
             Gdiplus::Graphics graphics(&surface);
             graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             graphics.TranslateTransform(shadowInset, shadowInset);
-            Gdiplus::SolidBrush card(Gdiplus::Color(surfaceShade, surfaceShade, surfaceShade));
-            fillRounded(graphics, card, 0, 0, float(body.cx), float(body.cy), radius);
+            if (background.GetA()) {
+                Gdiplus::SolidBrush card(background);
+                fillRounded(graphics, card, 0, 0, float(body.cx), float(body.cy), corner);
+            }
             paintContent(graphics);
             graphics.Flush(Gdiplus::FlushIntentionSync);
         }

@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include "translation.h"
 #include "theme.h"
+#include "toast.h"
 #include "translation_panel.h"
 #include "scroll_capture.h"
 
@@ -127,7 +128,6 @@ constexpr UINT scrollSampleInterval = 75;
 constexpr BYTE scrollMaskOpacity = 128;
 std::vector<DWORD> scrollBackdrop;
 SIZE scrollBackdropSize{};
-bool scrollPromptVisible;
 std::vector<RECT> windowTargets;
 constexpr int mosaicTile = 14;
 using MaskStroke = std::vector<RECT>;
@@ -353,7 +353,8 @@ void saveShortcuts(HWND dlg) {
             requested[i] = MAKEWORD(SendDlgItemMessageW(dlg, mod + 1, CB_GETITEMDATA, k, 0), modifiers[m]);
         }
         auto error=applyShortcuts(requested);
-        SetDlgItemTextW(dlg,309,error.empty() ? L"快捷键已保存。" : error.c_str());
+        toast::show(dlg, error.empty() ? L"快捷键已保存。" : error.c_str(),
+                    error.empty() ? toast::Kind::Success : toast::Kind::Error);
 }
 RECT rectangle(POINT a, POINT b) {
     return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
@@ -484,7 +485,7 @@ bool prepareMosaic() {
     return true;
 }
 void fail(const wchar_t *msg) {
-    MessageBoxW(stage == Stage::Idle ? owner : overlay, msg, L"SCREEN", MB_ICONWARNING);
+    toast::show(stage == Stage::Idle ? owner : overlay, msg, toast::Kind::Error);
 }
 void showCaptureCard();
 
@@ -547,8 +548,12 @@ void begin(CaptureKind kind, const RECT *area = nullptr) {
     pixels = static_cast<BYTE *>(data);
     if (bitmap && snapshot)
         oldBitmap = SelectObject(snapshot, bitmap);
-    BOOL ok = snapshot && pixels && oldBitmap &&
-              BitBlt(snapshot, 0, 0, width, height, desktop, x, y, SRCCOPY | CAPTUREBLT);
+    BOOL ok = FALSE;
+    if (snapshot && pixels && oldBitmap) {
+        toast::HideDuringCapture hideToasts({x, y, x + width, y + height});
+        if (!hideToasts.hidden.empty()) DwmFlush();
+        ok = BitBlt(snapshot, 0, 0, width, height, desktop, x, y, SRCCOPY | CAPTUREBLT);
+    }
     if (ok && !full) {
         frameBuffer = CreateCompatibleDC(desktop);
         frameSurface = CreateCompatibleBitmap(desktop, width, height);
@@ -712,7 +717,7 @@ void presentCapture(HGLOBAL dib, SIZE size, HMONITOR monitor) {
         if (image_editor::openDib(dib, false)) workbenchNewImage();
         else {
             showWorkbench();
-            MessageBoxW(image_editor::state.window, L"无法将截图载入工作台。", L"SCREEN", MB_ICONWARNING);
+            toast::show(image_editor::state.window, L"无法将截图载入工作台。", toast::Kind::Error);
         }
         GlobalFree(dib);
         return;
@@ -738,16 +743,20 @@ void showCaptureCard() {
     presentCapture(dib, size, MonitorFromPoint(end, MONITOR_DEFAULTTONEAREST));
 }
 
+scroll_capture::Result sampleScrolling(bool final = false) {
+    toast::HideDuringCapture hideToasts(scrolling.area);
+    if (!hideToasts.hidden.empty()) DwmFlush();
+    return scrolling.sample(final);
+}
+
 void finishScrolling() {
-    if (stage != Stage::Scrolling || scrollPromptVisible) return;
-    const auto result = scrolling.sample(true);
+    if (stage != Stage::Scrolling) return;
+    const auto result = sampleScrolling(true);
     if (scrolling.total == scrolling.h) {
         const wchar_t *status = result == scroll_capture::Result::Gap ?
             L"画面没有重叠，请滚回起点，再缓慢向下滚动。" :
             L"还未获取到后续画面，请在选区内向下滚动。";
-        scrollPromptVisible = true;
-        MessageBoxW(scrollControls ? scrollControls : owner, status, L"SCREEN", MB_ICONINFORMATION);
-        scrollPromptVisible = false;
+        toast::show(scrollControls, status);
         return;
     }
     const auto monitor = MonitorFromRect(&scrolling.area, MONITOR_DEFAULTTONEAREST);
@@ -760,7 +769,7 @@ void finishScrolling() {
     }
     presentCapture(dib, size, monitor);
     if (result == scroll_capture::Result::Limit)
-        fail(L"已达到长图大小上限，已生成能够拼接的部分。");
+        toast::show(owner, L"已达到长图大小上限，已生成能够拼接的部分。");
 }
 
 constexpr int scrollBarWidth = 124;
@@ -790,13 +799,11 @@ void paintScrollButtons(Gdiplus::Graphics &graphics, bool ready) {
     for (int i = 0; i < (ready ? 1 : 2); ++i) {
         const auto &r = buttons[i];
         const bool primary = ready || i == 1;
-        const BYTE tone = primary ? (scrollButtonPressed == i ? 207 : scrollButtonHover == i ? 250 : 240)
-                                  : (scrollButtonPressed == i ? 76 : scrollButtonHover == i ? 60 : 42);
-        Gdiplus::SolidBrush background(Gdiplus::Color(tone, tone, tone));
-        image_editor::roundedToolbarRect(graphics, background, float(r.left), float(r.top),
-                                         float(r.right - r.left), float(r.bottom - r.top));
-        image_editor::buttonLabel(graphics, labels[i], r,
-                                  primary ? Gdiplus::Color(22, 22, 22) : Gdiplus::Color(235, 235, 235));
+        Gdiplus::Color light, dark;
+        light.SetFromCOLORREF(theme::background);
+        dark.SetFromCOLORREF(theme::primary);
+        ui_button::paintText(graphics, r, {primary ? dark : light, primary ? light : dark},
+                             {scrollButtonHover == i, scrollButtonPressed == i}, labels[i]);
     }
 }
 
@@ -1107,7 +1114,7 @@ void startScrolling() {
     const POINT center{(area.left + area.right) / 2, (area.top + area.bottom) / 2};
     if (HWND target = GetAncestor(WindowFromPoint(center), GA_ROOT)) SetForegroundWindow(target);
     DwmFlush();
-    if (scrolling.sample(true) != scroll_capture::Result::Same ||
+    if (sampleScrolling(true) != scroll_capture::Result::Same ||
         !SetTimer(owner, scrollTimer, scrollSampleInterval, nullptr)) {
         closeFrame();
         fail(L"无法读取滚动截图的起始画面。");
@@ -1185,10 +1192,12 @@ void exportFrame(bool file) {
     }
     if (dib)
         GlobalFree(dib);
-    if (ok)
+    if (ok) {
+        toast::show(overlay, file ? L"截图已保存。" : L"截图已复制。", toast::Kind::Success);
         closeFrame();
-    else
+    } else {
         fail(L"导出失败。选区仍然保留，可重试。");
+    }
 }
 Command panelAction() { return translation_panel::extracting ? Extract : Translate; }
 
@@ -1260,29 +1269,7 @@ void extractToClipboard() {
 }
 
 bool copyText(const std::wstring &text) {
-    // CF_UNICODETEXT uses CRLF between lines.
-    std::wstring normalized;
-    for (size_t i = 0; i < text.size(); ++i) {
-        wchar_t ch = text[i];
-        if (ch == L'\n' && (i == 0 || text[i - 1] != L'\r')) normalized += L'\r';
-        normalized += ch;
-    }
-    size_t bytes = (normalized.size() + 1) * sizeof(wchar_t);
-    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    auto dest = data ? GlobalLock(data) : nullptr;
-    if (!dest) {
-        if (data) GlobalFree(data);
-        return false;
-    }
-    memcpy(dest, normalized.c_str(), bytes);
-    GlobalUnlock(data);
-    bool copied = false;
-    if (OpenClipboard(owner)) {
-        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
-        CloseClipboard();
-    }
-    if (!copied) GlobalFree(data);
-    return copied;
+    return translation_panel::copyText(owner, text);
 }
 
 void run(UINT id) {
@@ -1340,19 +1327,19 @@ void run(UINT id) {
         if(stage!=Stage::Editing && stage!=Stage::Redacting) break;
         bool extract = id == Extract;
         translation_panel::setMode(extract);
-        translation_panel::setText(extract ? L"正在提取选区文字…" : L"正在识别并翻译选区…");
+        translation_panel::setText(extract ? L"正在提取选区文字…" : L"正在识别并翻译选区…", false);
         positionPanel();
         if(translationWorker.joinable()){cancelTranslation();translationPending=true;break;}
         translationPending=false;
         bool english=translation_panel::english;
         HGLOBAL image = flatten();
         if (!image) {
-            translation_panel::setText(L"无法读取选区。");positionPanel();
+            translation_panel::setText(L"无法读取选区。", false);positionPanel();
             break;
         }
         auto operation = extract ? translation::Operation::Extract : translation::Operation::Translate;
         if (!startTextWorker(image, english, operation, false))
-            translation_panel::setText(L"无法启动文字识别任务。");
+            translation_panel::setText(L"无法启动文字识别任务。", false);
         break;
     }
     case Undo:
@@ -1395,6 +1382,8 @@ INT_PTR CALLBACK homeProc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
         LOGFONTW lf{};
         GetObjectW(reinterpret_cast<HFONT>(SendMessageW(wnd,WM_GETFONT,0,0)),sizeof(lf),&lf);
         lf.lfWeight=FW_BOLD;homeHeading=CreateFontIndirectW(&lf);
+        for (int id : {212, 213, 217, 114, 115, 308, 311})
+            ui_button::trackNativeButton(GetDlgItem(wnd, id));
         initShortcuts(wnd);
         for (int mod : shortcutControls)
             for (int id : {mod, mod + 1})
@@ -1442,7 +1431,7 @@ INT_PTR CALLBACK homeProc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
         case 212:case 213:switchPage(wnd,LOWORD(wp)==213);return TRUE;
         case 114:
             for(int i=0;i<shortcutCount;++i)selectShortcut(wnd,i,defaults[i]);
-            SetDlgItemTextW(wnd,309,L"点击保存快捷键以应用默认组合。");return TRUE;
+            toast::show(wnd, L"点击保存快捷键以应用默认组合。");return TRUE;
         case 115:saveShortcuts(wnd);return TRUE;
         case 308:toggleStartup(wnd);return TRUE;
         case 311:{
@@ -1451,8 +1440,8 @@ INT_PTR CALLBACK homeProc(HWND wnd,UINT msg,WPARAM wp,LPARAM lp){
                                 &hidden, sizeof(hidden)) == ERROR_SUCCESS) {
                 hideHomeOnCapture = hidden != 0;
                 SetDlgItemTextW(wnd,311,hideHomeOnCapture?L"已开启":L"已关闭");
-                SetDlgItemTextW(wnd,309,L"截图设置已更新。");
-            } else SetDlgItemTextW(wnd,309,L"无法保存截图设置。");
+                toast::show(wnd, L"截图设置已更新。", toast::Kind::Success);
+            } else toast::show(wnd, L"无法保存截图设置。", toast::Kind::Error);
             return TRUE;
         }
         case 217:{
@@ -1926,7 +1915,7 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
             initialSelection = selection;
             dragging = true;
             if(IsWindowVisible(translation_panel::window)){
-                translation_panel::setText(translation_panel::extracting ? L"松开鼠标后更新原文" : L"松开鼠标后更新翻译");positionPanel();
+                translation_panel::setText(translation_panel::extracting ? L"松开鼠标后更新原文" : L"松开鼠标后更新翻译", false);positionPanel();
             }
             stroke.clear();
             strokeTiles.clear();
@@ -2029,17 +2018,21 @@ LRESULT CALLBACK frameProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
 }
 LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
     if (msg == WM_TIMER && key == scrollTimer) {
-        if (stage == Stage::Scrolling && !scrollPromptVisible) {
-            const auto result = scrolling.sample();
+        if (stage == Stage::Scrolling) {
+            const auto result = sampleScrolling();
             if (result == scroll_capture::Result::Added && scrollPreview)
                 InvalidateRect(scrollPreview, nullptr, FALSE);
         }
         return 0;
     }
     if (msg == WM_TIMER && key == clipboardTimer) {
-        if (stage == Stage::Recognizing && !clipboardText.empty() &&
-            (copyText(clipboardText) || --clipboardAttempts == 0)) {
-            closeFrame();
+        if (stage == Stage::Recognizing && !clipboardText.empty()) {
+            const bool copied = copyText(clipboardText);
+            if (copied || --clipboardAttempts == 0) {
+                toast::show(reader, copied ? L"文案已复制。" : L"无法复制文案，请重试。",
+                            copied ? toast::Kind::Success : toast::Kind::Error);
+                closeFrame();
+            }
         }
         return 0;
     }
@@ -2067,11 +2060,14 @@ LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
             return 0;
         }
         if (copyResult && version == revision && stage == Stage::Recognizing) {
-            if (completed && !result.empty() && !copyText(result) &&
-                SetTimer(wnd, clipboardTimer, 35, nullptr)) {
+            const bool hasText = completed && !result.empty();
+            const bool copied = hasText && copyText(result);
+            if (hasText && !copied && SetTimer(wnd, clipboardTimer, 35, nullptr)) {
                 clipboardAttempts = 8;
                 clipboardText = std::move(result);
             } else {
+                toast::show(reader, copied ? L"文案已复制。" : hasText ? L"无法复制文案，请重试。" : L"未提取到文案。",
+                            copied ? toast::Kind::Success : toast::Kind::Error);
                 closeFrame();
             }
             return 0;
@@ -2079,7 +2075,7 @@ LRESULT CALLBACK ownerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
         if(IsWindowVisible(translation_panel::window) && !dragging){
             if(translationPending)run(panelAction());
             else if(!copyResult && version==revision){
-                translation_panel::setText(result.empty() ? L"文字处理失败。" : result);positionPanel();
+                translation_panel::setText(result.empty() ? L"文字处理失败。" : result, !result.empty());positionPanel();
             }
         }
         return 0;
@@ -2401,11 +2397,41 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         valid = valid && nextCard.feedbackButton == -1;
         GetWindowRect(first.window, &left);
         GetWindowRect(nextCard.window, &second);
-        valid = valid && cards.size() == 2 && left.bottom == cardArea.bottom - capture_cards::margin &&
+        valid = valid && cards.size() == 2 && left.bottom == cardArea.bottom - capture_cards::margin -
+                capture_cards::dockSize - capture_cards::dockGap &&
                 second.left == left.left && second.bottom + capture_cards::gap == left.top &&
                 (GetWindowLongPtrW(nextCard.window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
                 IsWindowVisible(nextCard.shadow) && nextCard.shadowSize.cx > 0 &&
                 nextCard.renderedSize.cx == second.right - second.left;
+        auto &dock = capture_cards::docks.at(first.monitor);
+        const auto beforeDock = cards.size();
+        capture_cards::toggleDock(dock);
+        valid = valid && dock.collapsed && dock.animating && first.dockPreview && nextCard.dockPreview;
+        const auto finishDock = [&] {
+            capture_cards::updateDockFlight(dock, dock.started + capture_cards::dockFlightMs + 144);
+        };
+        finishDock();
+        valid = valid && !dock.animating && cards.size() == beforeDock && IsWindowVisible(dock.window) &&
+                !IsWindowVisible(first.window) && !IsWindowVisible(nextCard.shadow) &&
+                dock.anchor.bounds.left == cardArea.left;
+        capture_cards::updateDockHover(dock, dock.hoverStarted + capture_cards::dockHoverMs);
+        RECT visibleLogo{};
+        valid = valid && IntersectRect(&visibleLogo, &dock.controlBounds, &cardArea) &&
+                visibleLogo.right - visibleLogo.left == capture_cards::dockSize / 2;
+        dock.hovered = true;
+        capture_cards::animateDockHover(dock);
+        capture_cards::updateDockHover(dock, dock.hoverStarted + capture_cards::dockHoverMs);
+        valid = valid && EqualRect(&dock.controlBounds, &dock.anchor.bounds);
+        const LONG middle = (cardArea.top + cardArea.bottom) / 2;
+        const RECT nearRight{cardArea.right - 48, middle, cardArea.right - 10, middle + capture_cards::dockSize};
+        dock.anchor = capture_cards::snapDock(nearRight);
+        valid = valid && dock.anchor.bounds.right == cardArea.right;
+        capture_cards::toggleDock(dock);
+        valid = valid && !dock.collapsed && dock.animating && first.dockPreview;
+        finishDock();
+        valid = valid && !dock.animating && IsWindowVisible(first.window) && IsWindowVisible(nextCard.shadow) &&
+                dock.controlBounds.left + dock.controlBounds.right == first.layout.left + first.layout.right &&
+                dock.controlBounds.bottom == cardArea.bottom - capture_cards::margin;
         capture_cards::pin(first);
         capture_cards::pin(nextCard);
         GetWindowRect(first.window, &right);
@@ -2517,29 +2543,39 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             valid = valid && editor.logo && !(GetWindowLongPtrW(editor.window, GWL_STYLE) & WS_CAPTION) &&
                     !(GetWindowLongPtrW(editor.window, GWL_STYLE) & WS_THICKFRAME) &&
                     (colorButton.top < undoButton.top || colorButton.right < undoButton.left) &&
-                    (saveButton.top > editor.buttons[image_editor::Redo].top ||
-                     saveButton.left > editor.buttons[image_editor::Redo].right) &&
+                    (saveButton.top > editor.buttons[image_editor::Clear].top ||
+                     saveButton.left > editor.buttons[image_editor::Clear].right) &&
                     (doneButton.top > minButton.top || doneButton.right < minButton.left) &&
                     closeButton.right == client.right - 10;
-            for (const RECT &button : editor.buttons)
-                valid = valid && button.right - button.left == image_editor::preferredButtonWidth;
+            const auto expectedButtonWidth = [](int tool) {
+                if (tool == image_editor::Save)
+                    return ui_button::textButtonWidth(image_editor::saveButtonText, FontStyleRegular);
+                if (tool == image_editor::Done)
+                    return ui_button::textButtonWidth(image_editor::doneButtonText, FontStyleRegular);
+                return image_editor::preferredButtonWidth;
+            };
+            for (int i = 0; i < image_editor::ToolCount; ++i)
+                valid = valid && editor.buttons[i].right - editor.buttons[i].left == expectedButtonWidth(i);
             Bitmap labelFixture(50, 30, PixelFormat32bppARGB);
             {
                 Graphics graphics(&labelFixture);
                 graphics.Clear(Color(0, 0, 0));
                 graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-                image_editor::buttonLabel(graphics, L"保存", {0, 0, 50, 30}, Color(255, 255, 255));
+                ui_button::buttonLabel(graphics, L"保存", {0, 0, 50, 30}, Color(255, 255, 255));
             }
             int topInk = 30, bottomInk = -1;
+            bool smoothedEdge = false;
             for (int y = 0; y < 30; ++y)
                 for (int x = 0; x < 50; ++x) {
                     Color pixel;
-                    if (labelFixture.GetPixel(x, y, &pixel) == Ok && pixel.GetR() > 64) {
+                    if (labelFixture.GetPixel(x, y, &pixel) != Ok) continue;
+                    if (pixel.GetR() > 0 && pixel.GetR() < 255) smoothedEdge = true;
+                    if (pixel.GetR() > 64) {
                         topInk = std::min(topInk, y);
                         bottomInk = std::max(bottomInk, y);
                     }
                 }
-            valid = valid && bottomInk >= topInk && std::abs(topInk + bottomInk - 29) <= 2;
+            valid = valid && smoothedEdge && bottomInk >= topInk && std::abs(topInk + bottomInk - 29) <= 2;
             POINT title{20, 22}, minimize{minButton.left + 4, 22}, corner{0, 0};
             ClientToScreen(editor.window, &title);
             ClientToScreen(editor.window, &minimize);
@@ -2549,12 +2585,15 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                     image_editor::windowHitTest(editor.window, corner) == HTTOPLEFT;
             image_editor::activate(image_editor::MaximizeWindow);
             MONITORINFO editorMonitor{sizeof(editorMonitor)};
-            RECT maximized{};
+            RECT maximized{}, maximizedWindow{};
             GetClientRect(editor.window, &maximized);
+            GetWindowRect(editor.window, &maximizedWindow);
             valid = valid && IsZoomed(editor.window) && GetMonitorInfoW(
                 MonitorFromWindow(editor.window, MONITOR_DEFAULTTONEAREST), &editorMonitor) &&
+                EqualRect(&maximizedWindow, &editorMonitor.rcWork) &&
                 maximized.right == editorMonitor.rcWork.right - editorMonitor.rcWork.left &&
-                maximized.bottom == editorMonitor.rcWork.bottom - editorMonitor.rcWork.top;
+                maximized.bottom == editorMonitor.rcWork.bottom - editorMonitor.rcWork.top &&
+                editor.canvas.bottom == maximized.bottom && !IsWindowVisible(editor.shadow);
             image_editor::activate(image_editor::MaximizeWindow);
             image_editor::activate(image_editor::MinimizeWindow);
             valid = valid && IsIconic(editor.window) && !IsWindowVisible(editor.shadow);
@@ -2587,7 +2626,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             valid = valid && editor.toolbarBottom > image_editor::toolbarHeight;
             for (int i = 0; i < image_editor::ToolCount; ++i) {
                 const auto &button = editor.buttons[i];
-                valid = valid && button.right - button.left == image_editor::preferredButtonWidth &&
+                valid = valid && button.right - button.left == expectedButtonWidth(i) &&
                         button.left >= 0 && button.right <= compactLayoutWidth;
                 for (int j = 0; j < i; ++j) {
                     RECT overlap{};
@@ -2757,6 +2796,16 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             SetWindowTextW(editor.textInput, L"");
             valid = valid && draftWidth() == 100 && draftHeight() == 40;
             SetWindowTextW(editor.textInput, L"SCREEN");
+            const RECT draftBeforeDelete = editor.textBox;
+            ValidateRect(editor.textInput, nullptr);
+            SendMessageW(editor.textInput, EM_SETSEL, 6, 6);
+            SendMessageW(editor.textInput, WM_CHAR, VK_BACK, 1);
+            wchar_t afterDelete[16]{};
+            GetWindowTextW(editor.textInput, afterDelete, ARRAYSIZE(afterDelete));
+            valid = valid && wcscmp(afterDelete, L"SCREE") == 0 &&
+                    EqualRect(&draftBeforeDelete, &editor.textBox) &&
+                    GetUpdateRect(editor.textInput, nullptr, FALSE);
+            SetWindowTextW(editor.textInput, L"SCREEN");
             POINT inside{8, 8};
             MapWindowPoints(editor.textInput, editor.window, &inside, 1);
             SendMessageW(editor.textInput, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 8));
@@ -2764,11 +2813,18 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             SendMessageW(editor.window, WM_LBUTTONUP, 0, MAKELPARAM(inside.x + 10, inside.y + 6));
             valid = valid && editor.textAnchor.x == 36 && editor.textAnchor.y == 26 &&
                     editor.revision == beforeText;
+            RECT draftFormat{};
+            SendMessageW(editor.textInput, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&draftFormat));
+            MapWindowPoints(editor.textInput, editor.window, reinterpret_cast<POINT *>(&draftFormat), 2);
             image_editor::finishTextInput(true);
             const auto insertedText = editor.revision;
             valid = valid && !editor.textInput && insertedText != beforeText;
             if (!editor.annotations.empty()) {
                 const auto &text = editor.annotations.back();
+                const float committedLeft = editor.view.left + text.position.x + text.bounds.X;
+                const float committedTop = editor.view.top + text.position.y + text.bounds.Y;
+                valid = valid && committedLeft >= draftFormat.left - 1 && committedLeft <= draftFormat.left + 4 &&
+                        committedTop >= draftFormat.top && committedTop <= draftFormat.top + 10;
                 POINT hit{text.position.x + int(text.bounds.X) + 4, text.position.y + int(text.bounds.Y) + 4};
                 SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, canvasPoint(hit.x, hit.y));
                 SendMessageW(editor.window, WM_MOUSEMOVE, MK_LBUTTON, canvasPoint(hit.x - 8, hit.y - 4));
@@ -2809,6 +2865,26 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             SetWindowTextW(editor.textInput, L"Discard");
             SendMessageW(editor.textInput, WM_KEYDOWN, VK_ESCAPE, 0);
             valid = valid && !editor.textInput && editor.revision == beforeText;
+            const auto annotationCount = editor.annotations.size();
+            Color editedPixel;
+            editor.image->GetPixel(36, 30, &editedPixel);
+            const RECT clear = editor.buttons[image_editor::Clear];
+            const auto clearClick = MAKELPARAM(clear.left + 10, clear.top + 10);
+            SendMessageW(editor.window, WM_LBUTTONDOWN, MK_LBUTTON, clearClick);
+            SendMessageW(editor.window, WM_LBUTTONUP, 0, clearClick);
+            Color clearedPixel;
+            editor.image->GetPixel(36, 30, &clearedPixel);
+            valid = valid && annotationCount > 0 && editor.annotations.empty() &&
+                    clearedPixel.GetR() == 255 && clearedPixel.GetValue() != editedPixel.GetValue() &&
+                    !image_editor::enabled(image_editor::Clear);
+            image_editor::activate(image_editor::Undo);
+            Color restoredPixel;
+            editor.image->GetPixel(36, 30, &restoredPixel);
+            valid = valid && editor.revision == beforeText && editor.annotations.size() == annotationCount &&
+                    restoredPixel.GetValue() == editedPixel.GetValue();
+            image_editor::activate(image_editor::Redo);
+            valid = valid && editor.annotations.empty() && !image_editor::enabled(image_editor::Clear);
+            image_editor::activate(image_editor::Undo);
             image_editor::activate(image_editor::Translate);
             valid = valid && editor.picker == image_editor::Picker::Translation && IsWindowVisible(editor.pickerWindow);
             constexpr int choiceY = paletteEdge + image_editor::translationRowHeight + 8;
@@ -2816,7 +2892,8 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                     image_editor::translationItemAt({0, 0}) < 0;
             SendMessageW(editor.pickerWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(paletteEdge + 4, choiceY));
             valid = valid && editor.picker == image_editor::Picker::None && editor.panelVisible &&
-                    editor.outputTitle == L"译文 · 中译英";
+                    editor.outputIsTranslation && editor.translationDirection == 1 &&
+                    IsWindowVisible(editor.outputCopy) && !IsWindowEnabled(editor.outputCopy);
             const RECT body = translation_panel::bodyBounds(editor.panel);
             RECT outputBounds{};
             GetWindowRect(editor.output, &outputBounds);
@@ -2844,7 +2921,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             Bitmap canvasSample(64, 64, PixelFormat32bppARGB);
             Graphics canvasSampleGraphics(&canvasSample);
             image_editor::paintCanvasImage(canvasSampleGraphics);
-            const RECT viewport = image_editor::canvasViewport();
+            const RECT viewport = editor.canvas;
             valid = valid && editor.preview &&
                     editor.preview->GetWidth() == UINT(viewport.right - viewport.left) &&
                     editor.preview->GetHeight() == UINT(viewport.bottom - viewport.top);
@@ -2927,16 +3004,9 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         translation_panel::setText(L"短译文");
         valid=valid && translation_panel::scrollbar.thumb().maxLine==0;
         translation_panel::setText(L"译文\n你好");
-        auto sectionStyle=[](LONG first,bool heading){
-            auto edit=translation_panel::content;
-            SendMessageW(edit,EM_SETSEL,first,first+1);
-            CHARFORMAT2W style{};
-            style.cbSize=sizeof(style);
-            SendMessageW(edit,EM_GETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&style));
-            return bool(style.dwEffects&CFE_BOLD)==heading &&
-                   style.crTextColor==(heading?translation_panel::headingInk:translation_panel::bodyInk);
-        };
-        valid=valid && sectionStyle(0,true) && sectionStyle(3,false);
+        wchar_t displayText[32]{};
+        GetWindowTextW(translation_panel::content, displayText, ARRAYSIZE(displayText));
+        valid = valid && wcscmp(displayText, L"你好") == 0 && IsWindowEnabled(translation_panel::copyButton);
         workerText = L"previous session";
         closeFrame();
         valid = valid && workerText.empty() && translation_panel::text.empty() &&
@@ -3019,7 +3089,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         selectShortcut(home,2,defaults[0]);
         SendMessageW(home,WM_COMMAND,115,0);
         wchar_t status[100]{};
-        GetDlgItemTextW(home,309,status,100);
+        if (!toast::items.empty()) GetWindowTextW(toast::items.back().window, status, ARRAYSIZE(status));
         valid=valid && wcsstr(status,L"不同")!=nullptr;
         SendMessageW(home,WM_COMMAND,114,0);
         // Exercise the Run value format under a private volatile key, never the actual startup key.
@@ -3055,6 +3125,22 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         SendMessageW(home,WM_CLOSE,0,0);
         valid=valid && IsWindow(home) && !IsWindowVisible(home);
         DestroyWindow(home);
+        toast::shutdown();
+        toast::show(nullptr, L"提示一");
+        toast::show(nullptr, L"提示二", toast::Kind::Success);
+        if (toast::items.size() == 2) {
+            const auto &older = toast::items.front(), &newer = toast::items.back();
+            const auto lastStart = newer.start;
+            toast::advance(lastStart + toast::enterMs);
+            valid = valid && older.targetY + older.size.cy + toast::gap <= newer.targetY &&
+                    older.shownY < newer.shownY &&
+                    (GetWindowLongPtrW(newer.window, GWL_EXSTYLE) & WS_EX_NOACTIVATE);
+            toast::advance(lastStart + toast::enterMs + toast::holdMs + toast::leaveMs);
+        } else {
+            valid = false;
+        }
+        valid = valid && toast::items.empty() && !toast::timer;
+        toast::shutdown();
         Gdiplus::GdiplusShutdown(graphicsToken);
         return valid ? 0 : 4;
     }
@@ -3079,6 +3165,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         return 1;
     WNDCLASSW wc{};
     wc.hInstance = app;
+    wc.hIcon = LoadIconW(app, MAKEINTRESOURCEW(100));
     wc.lpszClassName = L"ScreenOwner";
     wc.lpfnWndProc = ownerProc;
     RegisterClassW(&wc);
@@ -3106,15 +3193,24 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
     tray.uID = 1;
     tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     tray.uCallbackMessage = trayEvent;
-    tray.hIcon = LoadIconW(app,MAKEINTRESOURCEW(100));
+    tray.hIcon = static_cast<HICON>(LoadImageW(app, MAKEINTRESOURCEW(100), IMAGE_ICON,
+                                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    if (!tray.hIcon) tray.hIcon = wc.hIcon;
     wcscpy_s(tray.szTip, L"SCREEN · 截图");
+    const auto startupFailure = [](const wchar_t *message) {
+        toast::show(owner, message, toast::Kind::Error);
+        MSG messageLoop{};
+        while (!toast::items.empty() && GetMessageW(&messageLoop, nullptr, 0, 0) > 0)
+            DispatchMessageW(&messageLoop);
+        toast::shutdown();
+    };
     if (!Shell_NotifyIconW(NIM_ADD, &tray)) {
-        fail(L"无法创建通知区域图标。");
+        startupFailure(L"无法创建通知区域图标。");
         return 5;
     }
     loadShortcuts();
     home=CreateDialogParamW(app,MAKEINTRESOURCEW(201),nullptr,homeProc,0);
-    if(!home){fail(L"无法创建 SCREEN 首页。");return 3;}
+    if(!home){startupFailure(L"无法创建 SCREEN 首页。");return 3;}
     const HRESULT ole = OleInitialize(nullptr);
     if(wcscmp(args,L"--background")!=0)openPage(false);
     MSG msg;
@@ -3141,6 +3237,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
     DestroyWindow(home);
     DestroyWindow(overlay);
     DestroyWindow(owner);
+    toast::shutdown();
     Gdiplus::GdiplusShutdown(token);
     if(instance)CloseHandle(instance);
     return 0;
