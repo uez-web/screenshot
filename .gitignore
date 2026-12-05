@@ -26,3 +26,6 @@ __pycache__/
 
 # Machine-specific configuration
 /screen.ini
+
+# Design source assets
+/design/
