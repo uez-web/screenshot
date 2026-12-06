@@ -5,6 +5,11 @@ inline constexpr int radius = 10;
 inline constexpr int shadowInset = 20;
 inline constexpr BYTE surfaceShade = 37;
 inline constexpr BYTE hoverShade = 67;
+struct ShadowStyle {
+    int inset;
+    float outerSpread, outerAlpha, contactSpread, contactAlpha;
+};
+inline constexpr ShadowStyle defaultShadow{shadowInset, 19, 64, 11, 62};
 
 inline void fillRounded(Gdiplus::Graphics &graphics, const Gdiplus::Brush &brush,
                         float x, float y, float w, float h, float corner) {
@@ -18,7 +23,7 @@ inline void fillRounded(Gdiplus::Graphics &graphics, const Gdiplus::Brush &brush
     graphics.FillPath(&brush, &path);
 }
 
-inline DWORD shadowAlpha(float x, float y, SIZE body, float corner = radius) {
+inline DWORD shadowAlpha(float x, float y, SIZE body, float corner = radius, ShadowStyle style = defaultShadow) {
     auto layer = [&](float spread, float drop, float maximum) {
         float dx = std::max(0.f, std::abs(x - body.cx / 2.f) - body.cx / 2.f + corner);
         float dy = std::max(0.f, std::abs(y - body.cy / 2.f - drop) - body.cy / 2.f + corner);
@@ -26,15 +31,17 @@ inline DWORD shadowAlpha(float x, float y, SIZE body, float corner = radius) {
         float coverage = std::max(0.f, 1.f - distance / spread);
         return maximum * coverage * coverage;
     };
-    float outer = layer(19, 1, 64), contact = layer(11, 4, 62);
+    float outer = layer(style.outerSpread, 1, style.outerAlpha);
+    float contact = layer(style.contactSpread, 4, style.contactAlpha);
     return DWORD(std::lround(contact + outer * (1.f - contact / 255.f)));
 }
 
 template <typename Painter>
 bool update(HWND wnd, POINT position, SIZE body, Painter paintContent,
             Gdiplus::Color background = Gdiplus::Color(surfaceShade, surfaceShade, surfaceShade),
-            bool shadow = true, float corner = radius) {
-    SIZE size{body.cx + 2 * shadowInset, body.cy + 2 * shadowInset};
+            bool shadow = true, float corner = radius, ShadowStyle style = defaultShadow) {
+    const int inset = style.inset;
+    SIZE size{body.cx + 2 * inset, body.cy + 2 * inset};
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
     void *storage = nullptr;
@@ -47,8 +54,8 @@ bool update(HWND wnd, POINT position, SIZE body, Painter paintContent,
         if (shadow) {
             for (int y = 0; y < size.cy; ++y)
                 for (int x = 0; x < size.cx; ++x)
-                    buffer[size_t(y) * size.cx + x] = shadowAlpha(x - shadowInset + 0.5f,
-                                                                 y - shadowInset + 0.5f, body, corner) << 24;
+                    buffer[size_t(y) * size.cx + x] = shadowAlpha(x - inset + 0.5f, y - inset + 0.5f,
+                                                                 body, corner, style) << 24;
         } else {
             std::fill_n(buffer, size_t(size.cx) * size.cy, DWORD{});
         }
@@ -57,7 +64,7 @@ bool update(HWND wnd, POINT position, SIZE body, Painter paintContent,
                                     static_cast<BYTE *>(storage));
             Gdiplus::Graphics graphics(&surface);
             graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            graphics.TranslateTransform(shadowInset, shadowInset);
+            graphics.TranslateTransform(float(inset), float(inset));
             if (background.GetA()) {
                 Gdiplus::SolidBrush card(background);
                 fillRounded(graphics, card, 0, 0, float(body.cx), float(body.cy), corner);

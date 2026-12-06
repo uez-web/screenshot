@@ -25,7 +25,7 @@ __pycache__/
 *.dll
 
 # Machine-specific configuration
-/screen.ini
+/veilshot.ini
 
 # Design source assets
 /design/

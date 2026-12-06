@@ -3,7 +3,7 @@ setlocal
 pushd "%~dp0"
 call "%~dp0msvc-env.cmd"
 if errorlevel 1 exit /b 2
-if not exist build\offline\screen-qr.exe exit /b 2
+if not exist build\offline\veilshot-qr.exe exit /b 2
 if not exist build\offline\ocr_local.py exit /b 2
 if not exist build\offline\pp-ocrv6\runtime\rapidocr\models\PP-OCRv6_det_small.onnx exit /b 2
 if not exist build\offline\pp-ocrv6\runtime\rapidocr\models\PP-OCRv6_rec_small.onnx exit /b 2

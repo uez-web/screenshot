@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ScreenQR LANGUAGES C CXX)
+project(VeilShotQR LANGUAGES C CXX)
 
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
@@ -18,16 +18,16 @@ FetchContent_Declare(zxing
     URL_HASH SHA256=22de54acf5b9e47e20ae5b0510fb2da95f5fa45200f26ca38e4f4967da839253)
 FetchContent_MakeAvailable(zxing)
 
-add_executable(screen-qr decoder.cpp)
-target_compile_features(screen-qr PRIVATE cxx_std_20)
-target_compile_definitions(screen-qr PRIVATE NOMINMAX)
-target_link_libraries(screen-qr PRIVATE ZXing::ZXing)
-set_target_properties(screen-qr PROPERTIES
+add_executable(veilshot-qr decoder.cpp)
+target_compile_features(veilshot-qr PRIVATE cxx_std_20)
+target_compile_definitions(veilshot-qr PRIVATE NOMINMAX)
+target_link_libraries(veilshot-qr PRIVATE ZXing::ZXing)
+set_target_properties(veilshot-qr PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${SCREEN_OFFLINE_DIR}")
-add_custom_command(TARGET screen-qr POST_BUILD
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${VEILSHOT_OFFLINE_DIR}")
+add_custom_command(TARGET veilshot-qr POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${zxing_SOURCE_DIR}/LICENSE" "$<TARGET_FILE_DIR:screen-qr>/ZXing-LICENSE.txt"
+        "${zxing_SOURCE_DIR}/LICENSE" "$<TARGET_FILE_DIR:veilshot-qr>/ZXing-LICENSE.txt"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/libzueci-LICENSE.txt" "$<TARGET_FILE_DIR:screen-qr>/libzueci-LICENSE.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libzueci-LICENSE.txt" "$<TARGET_FILE_DIR:veilshot-qr>/libzueci-LICENSE.txt"
     VERBATIM)

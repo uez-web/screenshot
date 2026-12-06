@@ -7,7 +7,7 @@
 // Wait until the real child is running with its pipes open before cancelling.
 bool cancellationTest() {
     translation::Handle ready, cancel;
-    auto name = L"Local\\SCREEN-smoke-" + std::to_wstring(GetCurrentProcessId());
+    auto name = L"Local\\VeilShot-smoke-" + std::to_wstring(GetCurrentProcessId());
     ready.h = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
     cancel.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ready.h || !cancel.h) return false;
@@ -182,7 +182,7 @@ int screenshotTest(bool tightCrop, bool mixedSize = false) {
             }
             if (index>=2) {
                 bool correct = index==2 ? completed && extracted==L"保存" :
-                    !completed && extracted==L"选区中没有识别到文字。";
+                    !completed && extracted==L"No text was detected in the selection.";
                 GlobalFree(dib);
                 if (!correct) {
                     fprintf(stderr, "Unexpected OCR result for fixture %d (completed=%d).\n", index, completed);
@@ -215,7 +215,8 @@ int screenshotTest(bool tightCrop, bool mixedSize = false) {
         std::string utf8(size,'\0');
         WideCharToMultiByte(CP_UTF8,0,result.c_str(),-1,utf8.data(),size,nullptr,nullptr);
         printf("%s: %s\n",english?"en-zh":"zh-en",utf8.c_str());
-        if(completed && result.compare(0,3,L"译文\n")==0 && result.find(sample)==std::wstring::npos) {
+        if(completed && result.compare(0, ARRAYSIZE(translation::resultHeading) - 1, translation::resultHeading) == 0 &&
+           result.find(sample)==std::wstring::npos) {
             auto translated=result.substr(3);
             bool targetScript=std::any_of(translated.begin(),translated.end(),[english](wchar_t c){
                 return english?(c>=0x3400 && c<=0x9fff):((c>=L'A' && c<=L'Z')||(c>=L'a' && c<=L'z'));

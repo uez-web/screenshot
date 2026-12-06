@@ -7,8 +7,10 @@
 #include <sstream>
 #include <vector>
 #include "image_bounds.h"
+#include "localization.h"
 
 namespace translation {
+inline constexpr wchar_t resultHeading[] = L"Translation\n";
 inline std::wstring directory() {
     std::wstring path(32768, L'\0');
     DWORD length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -147,17 +149,17 @@ inline std::wstring processText(HGLOBAL dib, const std::wstring &dir, bool engli
     if (completed) *completed = false;
     const SIZE_T available = GlobalSize(dib);
     if (available < sizeof(BITMAPINFOHEADER))
-        return L"截图数据不完整。";
+        return app_language::tr(L"Screenshot data is incomplete.");
     auto header = static_cast<BITMAPINFOHEADER *>(GlobalLock(dib));
     if (!header)
-        return L"无法读取选区。";
+        return app_language::tr(L"Could not read the selection.");
     struct Unlock { HGLOBAL h; ~Unlock() { GlobalUnlock(h); } };
     std::string bmp;
     {
         Unlock unlock{dib};
         DWORD size = image_bounds::dibBytes(*header);
         if (!size || size > available)
-            return L"截图格式或尺寸无效。";
+            return app_language::tr(L"The screenshot format or dimensions are invalid.");
         BITMAPFILEHEADER file{};
         file.bfType = 0x4d42;
         file.bfOffBits = sizeof(file) + sizeof(*header);
@@ -166,8 +168,8 @@ inline std::wstring processText(HGLOBAL dib, const std::wstring &dir, bool engli
         bmp.append(reinterpret_cast<const char *>(header), file.bfSize - sizeof(file));
     }
     std::string text;
-    if (operation == Operation::Extract && exists(dir + L"screen-qr.exe") &&
-        filter(dir, L"screen-qr.exe", L"", bmp, text, cancel) && !text.empty()) {
+    if (operation == Operation::Extract && exists(dir + L"veilshot-qr.exe") &&
+        filter(dir, L"veilshot-qr.exe", L"", bmp, text, cancel) && !text.empty()) {
         auto decoded = decodeUtf8(text);
         if (!decoded.empty()) {
             if (completed) *completed = true;
@@ -179,20 +181,20 @@ inline std::wstring processText(HGLOBAL dib, const std::wstring &dir, bool engli
     const auto models = dir + L"pp-ocrv6\\runtime\\rapidocr\\models\\";
     if (!exists(dir + L"python\\python.exe") || !exists(dir + L"ocr_local.py") ||
         !exists(models + L"PP-OCRv6_det_small.onnx") || !exists(models + L"PP-OCRv6_rec_small.onnx"))
-        return L"PP-OCRv6 Small 离线识别包未安装完整。";
+        return app_language::tr(L"The PP-OCRv6 Small offline recognition package is incomplete.");
     const wchar_t *arguments = operation == Operation::Extract ? L"-B ocr_local.py extract"
                                                                 : L"-B ocr_local.py article";
     if (!filter(dir, L"python\\python.exe", arguments, bmp, text, cancel)) {
         if (cancel && WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return {};
-        return L"离线文字识别失败，请检查 PP-OCRv6 Small 模型和本地运行库。";
+        return app_language::tr(L"Offline recognition failed. Check the PP-OCRv6 Small models and runtime.");
     }
     if (operation == Operation::Extract) {
         auto last = text.find_last_not_of(" \t\r\n\f");
         if (last == std::string::npos)
-            return L"选区中没有识别到文字。";
+            return app_language::tr(L"No text was detected in the selection.");
         text.resize(last + 1);
         auto result = decodeUtf8(text);
-        if (result.empty()) return L"无法读取识别文字。";
+        if (result.empty()) return app_language::tr(L"Could not read the recognized text.");
         if (completed) *completed = true;
         return result;
     }
@@ -215,23 +217,23 @@ inline std::wstring processText(HGLOBAL dib, const std::wstring &dir, bool engli
         paragraph = false;
     }
     if (input.empty())
-        return L"选区中没有识别到文字。";
+        return app_language::tr(L"No text was detected in the selection.");
     input += '\n';
     const std::wstring modelDir = dir + (english ? L"translate-en_zh-1_9\\" : L"translate-zh_en-1_9\\");
     const bool bundled = exists(dir + L"python\\python.exe") && exists(dir + L"translate_local.py") &&
                          exists(modelDir + L"model\\model.bin") && exists(modelDir + L"sentencepiece.model");
     if (!bundled && (!exists(dir+L"marian-decoder.exe") || !exists(dir+(english?L"en-zh.yml":L"zh-en.yml"))))
-        return L"当前方向的离线翻译包尚未安装。";
+        return app_language::tr(L"The offline model for this translation direction is not installed.");
     std::string output;
     if (!filter(dir, bundled ? L"python\\python.exe" : L"marian-decoder.exe",
                 bundled ? (english ? L"-B translate_local.py en_zh" : L"-B translate_local.py zh_en") :
                 (english ? L"-c en-zh.yml --cpu-threads 1" : L"-c zh-en.yml --cpu-threads 1"), input,
                 output, cancel))
-        return L"翻译失败，请检查当前方向的模型配置。";
+        return app_language::tr(L"Translation failed. Check the model for this language direction.");
     auto result = decodeUtf8(output);
     if (result.empty())
-        return L"翻译引擎未返回有效译文。";
+        return app_language::tr(L"The translation engine returned no usable text.");
     if (completed) *completed = true;
-    return L"译文\n"+result;
+    return std::wstring(resultHeading) + result;
 }
 } // namespace translation

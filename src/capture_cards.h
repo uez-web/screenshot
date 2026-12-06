@@ -37,7 +37,7 @@ struct Card {
 inline std::vector<std::shared_ptr<Card>> cards;
 inline void (*editDocument)(Card &){};
 inline std::unordered_map<HMONITOR, size_t> previewOffset;
-inline constexpr wchar_t className[] = L"ScreenCaptureCard";
+inline constexpr wchar_t className[] = L"VeilShotCaptureCard";
 inline constexpr int margin = 16;
 inline constexpr int gap = 16;
 inline constexpr int minHeight = 80;
@@ -54,12 +54,15 @@ inline constexpr int feedbackHoldMs = 1150;
 inline constexpr int enterMs = 340;
 inline constexpr int leaveMs = 290;
 inline constexpr int dockSize = 38;
+inline constexpr wchar_t collapseLabel[] = L"Collapse";
+inline constexpr int collapseIconWidth = 16;
+inline constexpr int collapseIconGap = 6;
 inline constexpr int dockGap = 8;
 inline constexpr int dockFlightMs = 310;
 inline constexpr UINT_PTR dockTimer = 1;
 inline constexpr UINT_PTR dockHoverTimer = 2;
 inline constexpr int dockHoverMs = 170;
-inline constexpr wchar_t dockClass[] = L"ScreenCaptureDock";
+inline constexpr wchar_t dockClass[] = L"VeilShotCaptureDock";
 
 enum class DockEdge { Left, Right, Top, Bottom };
 struct DockAnchor {
@@ -114,7 +117,7 @@ inline bool prepareDragDirectory() {
     DWORD length = GetTempPathW(ARRAYSIZE(temporary), temporary);
     if (!length || length >= ARRAYSIZE(temporary) ||
         FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, suffix, ARRAYSIZE(suffix))) return false;
-    auto path = std::wstring(temporary) + L"SCREEN-" + suffix;
+    auto path = std::wstring(temporary) + L"VeilShot-" + suffix;
     if (!CreateDirectoryW(path.c_str(), nullptr)) return false;
     dragDirectory = std::move(path);
     return true;
@@ -139,7 +142,7 @@ inline HRESULT fileDropData(const wchar_t *path, IDataObject **data) {
 
 inline HRESULT dragImage(const Card &card) {
     if (!prepareDragDirectory()) return E_FAIL;
-    auto path = dragDirectory + L"\\SCREEN-" + std::to_wstring(++dragSequence) + L".png";
+    auto path = dragDirectory + L"\\VeilShot-" + std::to_wstring(++dragSequence) + L".png";
     if (!savePng(card.image, path.c_str())) return E_FAIL;
 
     IDataObject *data = nullptr;
@@ -238,12 +241,13 @@ inline Dock &getDock(HMONITOR monitor, HWND parent) {
     dock.monitor = monitor;
     if (!dock.window)
         dock.window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                                     dockClass, L"收起截图", WS_POPUP, 0, 0, 0, 0, parent, nullptr,
+                                     dockClass, app_language::tr(L"Collapse screenshots"), WS_POPUP, 0, 0, 0, 0, parent, nullptr,
                                      GetModuleHandleW(nullptr), &dock);
     return dock;
 }
 
 inline void hideCard(Card &card) {
+    if (card.hovered) card.renderedSize = {};
     card.hovered = false;
     card.hotButton = -1;
     ShowWindow(card.window, SW_HIDE);
@@ -307,7 +311,7 @@ inline bool startMotion(Card &card, Motion motion) {
     return true;
 }
 
-inline void arrange(HMONITOR monitor, bool prepareExpansion = false) {
+inline void arrange(HMONITOR monitor, bool prepareExpansion = false, int scrollStep = 0) {
     RECT area = workArea(monitor);
     int available = area.bottom - area.top - 2 * margin;
     int availableWidth = area.right - area.left - 2 * margin;
@@ -320,11 +324,16 @@ inline void arrange(HMONITOR monitor, bool prepareExpansion = false) {
     Dock *dock = nullptr;
     if (!left.empty()) dock = &getDock(monitor, GetWindow(left.front()->window, GW_OWNER));
     else if (auto found = docks.find(monitor); found != docks.end()) dock = &found->second;
-    const int reserve = dock && dock->window ? dockSize + dockGap : 0;
+    const int reserve = dock && dock->window ? ui_button::textButtonHeight + dockGap : 0;
     const int leftHeight = std::max(1, available - reserve);
     const size_t leftCapacity = size_t(std::max(1, (leftHeight + gap) / (minHeight + gap)));
     size_t maximumOffset = left.size() - std::min(left.size(), leftCapacity);
     size_t offset = std::min(previewOffset[monitor], maximumOffset);
+    if (scrollStep) {
+        if ((scrollStep > 0 && offset == maximumOffset) || (scrollStep < 0 && offset == 0)) return;
+        if (scrollStep > 0) ++offset;
+        else --offset;
+    }
     previewOffset[monitor] = offset;
     auto column = [&](const std::vector<Card *> &list, bool pinned, size_t start) {
         const int columnHeight = pinned ? available : leftHeight;
@@ -336,21 +345,24 @@ inline void arrange(HMONITOR monitor, bool prepareExpansion = false) {
         int maxHeight = std::min(pinned ? pinnedMaxHeight : 250, (columnHeight - (count - 1) * gap) / count);
         int y = pinned ? area.top + margin : area.bottom - margin - reserve;
         int x = pinned ? area.right - margin - w : area.left + margin;
-        for (size_t i = 0; i < list.size(); ++i) {
+        for (size_t i = start; i < end; ++i) {
             Card &card = *list[i];
-            if (i < start || i >= end) {
-                card.layout = {};
-                hideCard(card);
-                continue;
-            }
             int h = std::clamp(MulDiv(w, card.source.cy, card.source.cx), std::min(minHeight, maxHeight), maxHeight);
             int top = pinned ? y : y - h;
-            card.layout = {x, top, x + w, top + h};
-            if (pinned || !prepareExpansion) {
+            const RECT layout{x, top, x + w, top + h};
+            const bool moved = !EqualRect(&card.layout, &layout);
+            card.layout = layout;
+            if ((pinned || !prepareExpansion) && (!scrollStep || moved || !IsWindowVisible(card.window))) {
                 place(card);
-                InvalidateRect(card.window, nullptr, FALSE);
+                if (!scrollStep) InvalidateRect(card.window, nullptr, FALSE);
             }
             y += pinned ? h + gap : -h - gap;
+        }
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i >= start && i < end) continue;
+            Card &card = *list[i];
+            card.layout = {};
+            if (IsWindowVisible(card.window)) hideCard(card);
         }
     };
     if (!dock || !dock->animating || prepareExpansion) {
@@ -363,16 +375,18 @@ inline void arrange(HMONITOR monitor, bool prepareExpansion = false) {
             column(left, false, maximumOffset - offset);
         }
     }
-    column(right, true, 0);
-    if (dock && dock->window && !dock->animating && !prepareExpansion) {
+    if (!scrollStep) column(right, true, 0);
+    if (!scrollStep && dock && dock->window && !dock->animating && !prepareExpansion) {
         if (left.empty()) {
             ShowWindow(dock->window, SW_HIDE);
             dock->collapsed = false;
         } else if (!dock->dragging) {
             const LONG bottom = area.bottom - margin;
-            const LONG controlLeft = area.left + margin + (std::min(previewWidth, availableWidth) - dockSize) / 2;
-            RECT control{controlLeft, bottom - dockSize, controlLeft + dockSize, bottom};
-            SetWindowTextW(dock->window, dock->collapsed ? L"展开截图" : L"收起截图");
+            const int buttonWidth = ui_button::textButtonWidth(app_language::tr(collapseLabel), Gdiplus::FontStyleRegular) +
+                                           collapseIconWidth + collapseIconGap;
+            const LONG controlLeft = area.left + margin + (std::min(previewWidth, availableWidth) - buttonWidth) / 2;
+            RECT control{controlLeft, bottom - ui_button::textButtonHeight, controlLeft + buttonWidth, bottom};
+            SetWindowTextW(dock->window, dock->collapsed ? app_language::tr(L"Expand screenshots") : app_language::tr(collapseLabel));
             if (!dock->collapsed || !IsWindowVisible(dock->window))
                 paintDock(*dock, dock->collapsed ? dockIconBounds(*dock, dock->hovered) : control);
         }
@@ -486,7 +500,7 @@ inline void pin(Card &card) {
         for (const auto &item : cards)
             if (item->pinned && !item->manuallyPositioned && item->monitor == card.monitor) ++count;
         if (count * minHeight + (count - 1) * gap + 2 * margin > area.bottom - area.top) {
-            toast::show(card.window, L"右侧已排满，请关闭一张置顶截图后再试。", toast::Kind::Error);
+            toast::show(card.window, app_language::tr(L"The pinned column is full. Close a pinned screenshot and try again."), toast::Kind::Error);
             return;
         }
     }
@@ -676,9 +690,12 @@ inline bool paintBlurredPreview(Card &card, HDC dc, RECT r) {
                             &info, DIB_RGB_COLORS) != 0;
 }
 
-inline void paintButtons(const Card &card, Gdiplus::Graphics &g, RECT r, POINT origin, float sampling) {
+enum class RemovalIcon { Close, Delete };
+
+inline void paintButtons(const Card &card, Gdiplus::Graphics &g, RECT r, POINT origin, float sampling,
+                         POINT destination = {}, RemovalIcon removal = RemovalIcon::Close) {
     g.ScaleTransform(sampling, sampling);
-    g.TranslateTransform(float(-origin.x), float(-origin.y));
+    g.TranslateTransform(float(destination.x - origin.x), float(destination.y - origin.y));
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
@@ -701,25 +718,30 @@ inline void paintButtons(const Card &card, Gdiplus::Graphics &g, RECT r, POINT o
         g.ResetTransform();
         g.ScaleTransform(sampling, sampling);
         float scale = buttonScale(card, i);
-        g.TranslateTransform(b.left - origin.x + (b.right - b.left) * (1.0f - scale) / 2,
-                             b.top - origin.y + (b.bottom - b.top) * (1.0f - scale) / 2);
+        g.TranslateTransform(destination.x + b.left - origin.x + (b.right - b.left) * (1.0f - scale) / 2,
+                             destination.y + b.top - origin.y + (b.bottom - b.top) * (1.0f - scale) / 2);
         g.ScaleTransform(scale, scale);
         ui_button::paint(g, {0.0f, 0.0f, float(w), float(h)}, {light, dark},
                          {card.hotButton == i, card.pressedButton == i, enabledButton(i)},
                          [&](Gdiplus::Color color) {
             Gdiplus::SolidBrush ink(color);
-            Gdiplus::Pen pen(color, 1.6f);
+            ui_button::IconPen pen(color, 1.6f);
             if (action == Copy || action == Save) {
-                const wchar_t *label = action == Save ? L"Save" : L"Copy";
+                const wchar_t *label = action == Save ? app_language::tr(L"Save") : app_language::tr(L"Copy");
                 ui_button::buttonLabel(g, label, {0, 0, w, h}, color,
                                        Gdiplus::FontStyleRegular);
                 return;
             }
             const float iconInset = (w - 24) / 2.0f;
             g.TranslateTransform(iconInset, iconInset);
-            if (action == Close) {
-                g.DrawLine(&pen, 8, 8, 16, 16);
-                g.DrawLine(&pen, 16, 8, 8, 16);
+            if (action == Close && removal == RemovalIcon::Delete) {
+                g.DrawLine(&pen, 6, 8, 18, 8);
+                g.DrawLine(&pen, 10, 5, 14, 5);
+                const Gdiplus::Point bin[] = {{8, 8}, {9, 18}, {15, 18}, {16, 8}};
+                g.DrawLines(&pen, bin, ARRAYSIZE(bin));
+                g.DrawLine(&pen, 12, 11, 12, 15);
+            } else if (action == Close) {
+                ui_button::drawCloseIcon(g, color, 12, 12, ui_button::iconScale);
             } else if (action == Pin) {
                 Gdiplus::Point head[] = {{12,6},{18,12},{14,13},{12,16},{8,12},{11,10},{12,6}};
                 if (card.pinned) g.FillPolygon(&ink, head, ARRAYSIZE(head));
@@ -787,8 +809,8 @@ inline void paintSmoothOverlay(const Card &card, DWORD *surface, RECT r) {
 }
 
 
-inline DWORD roundedCornerAlpha(int x, int y, int w, int h) {
-    int radius = std::min({cardRadius, w / 2, h / 2});
+inline DWORD roundedCornerAlpha(int x, int y, int w, int h, int cornerRadius = cardRadius) {
+    int radius = std::min({cornerRadius, w / 2, h / 2});
     int dx = radius - std::min(x, w - 1 - x);
     int dy = radius - std::min(y, h - 1 - y);
     if (dx <= 0 || dy <= 0) return 255;
@@ -872,24 +894,28 @@ inline void paintDock(Dock &dock, RECT bounds) {
     dark.SetFromCOLORREF(theme::primary);
     const bool showLogo = dock.collapsed || dock.animating;
     const POINT origin{bounds.left - floating_card::shadowInset, bounds.top - floating_card::shadowInset};
-    floating_card::update(dock.window, origin, {dockSize, dockSize}, [&](Graphics &g) {
+    const LONG bodyWidth = bounds.right - bounds.left;
+    const LONG bodyHeight = bounds.bottom - bounds.top;
+    floating_card::update(dock.window, origin, {bodyWidth, bodyHeight}, [&](Graphics &g) {
         if (showLogo) {
             if (logo) {
                 Bitmap artwork(logo);
                 g.DrawImage(&artwork, 1, 1, 36, 36);
             }
         } else {
-            ui_button::paint(g, {0, 0, dockSize, dockSize}, {Color(0, 0, 0, 0), dark},
+            ui_button::paint(g, {0, 0, float(bodyWidth), float(bodyHeight)}, {Color(0, 0, 0, 0), dark},
                              {dock.hovered, dock.pressed}, [&](Color ink) {
-                Pen pen(ink, 1.7f);
-                pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-                pen.SetLineJoin(LineJoinRound);
-                const Point arrow[] = {{13, 16}, {19, 22}, {25, 16}};
+                ui_button::IconPen pen(ink, 1.7f);
+                constexpr int x = ui_button::textButtonPadding + collapseIconWidth / 2;
+                const int y = bodyHeight / 2;
+                const Point arrow[] = {{x - 5, y - 4}, {x, y + 1}, {x + 5, y - 4}};
                 g.DrawLines(&pen, arrow, ARRAYSIZE(arrow));
-                g.DrawLine(&pen, 13, 26, 25, 26);
+                g.DrawLine(&pen, x - 5, y + 5, x + 5, y + 5);
+                ui_button::buttonLabel(g, app_language::tr(collapseLabel), {collapseIconWidth + collapseIconGap, 0, bodyWidth, bodyHeight},
+                                       ink, FontStyleRegular);
             });
         }
-    }, showLogo ? Color(0, 0, 0, 0) : light, !showLogo, dockSize / 2.f);
+    }, showLogo ? Color(0, 0, 0, 0) : light, !showLogo, bodyHeight / 2.f);
     moveDockWindow(dock, bounds);
 }
 
@@ -917,11 +943,22 @@ inline RECT dockIconBounds(const Dock &dock, bool revealed) {
     return bounds;
 }
 
+inline bool insideDockHoverArea(const Dock &dock, POINT cursor) {
+    // Keep the hover area fixed while the artwork moves underneath the pointer.
+    const RECT hidden = dockIconBounds(dock, false);
+    const RECT revealed = dock.anchor.bounds;
+    RECT area{};
+    UnionRect(&area, &hidden, &revealed);
+    InflateRect(&area, 4, 4);
+    return PtInRect(&area, cursor) != FALSE;
+}
+
 inline void animateDockHover(Dock &dock) {
     dock.hoverFrom = dock.controlBounds;
     dock.hoverTo = dockIconBounds(dock, dock.hovered);
     if (EqualRect(&dock.hoverFrom, &dock.hoverTo)) {
-        KillTimer(dock.window, dockHoverTimer);
+        if (dock.hovered) SetTimer(dock.window, dockHoverTimer, 50, nullptr);
+        else KillTimer(dock.window, dockHoverTimer);
         return;
     }
     dock.hoverStarted = GetTickCount64();
@@ -936,7 +973,10 @@ inline void updateDockHover(Dock &dock, ULONGLONG now) {
     OffsetRect(&next, std::lround((dock.hoverTo.left - next.left) * progress),
                std::lround((dock.hoverTo.top - next.top) * progress));
     if (!EqualRect(&next, &dock.controlBounds)) moveDockWindow(dock, next);
-    if (remaining == 0) KillTimer(dock.window, dockHoverTimer);
+    if (remaining == 0) {
+        if (dock.hovered) SetTimer(dock.window, dockHoverTimer, 50, nullptr);
+        else KillTimer(dock.window, dockHoverTimer);
+    }
 }
 
 inline std::unique_ptr<Gdiplus::Bitmap> snapshotForDock(const Card &card, RECT bounds) {
@@ -999,6 +1039,7 @@ inline void toggleDock(Dock &dock) {
     const bool collapse = !dock.collapsed;
     if (collapse && IsRectEmpty(&dock.anchor.bounds)) {
         RECT next = dock.controlBounds;
+        next.top = next.bottom - dockSize;
         OffsetRect(&next, workArea(dock.monitor).left - next.left, 0);
         dock.anchor = snapDock(next);
     }
@@ -1021,7 +1062,7 @@ inline void toggleDock(Dock &dock) {
         hideCard(*card);
         SetWindowRgn(card->window, nullptr, FALSE);
     }
-    SetWindowTextW(dock.window, collapse ? L"展开截图" : L"收起截图");
+    SetWindowTextW(dock.window, collapse ? app_language::tr(L"Expand screenshots") : app_language::tr(collapseLabel));
     paintDock(dock, dock.anchor.bounds);
     if (SetTimer(dock.window, dockTimer, USER_TIMER_MINIMUM, nullptr)) updateDockFlight(dock, dock.started);
     else updateDockFlight(dock, dock.started + dockFlightMs + 144);
@@ -1030,10 +1071,7 @@ inline void toggleDock(Dock &dock) {
 inline void scrollPreviews(HMONITOR monitor, int delta) {
     const auto dock = docks.find(monitor);
     if (!delta || (dock != docks.end() && (dock->second.collapsed || dock->second.animating))) return;
-    auto &offset = previewOffset[monitor];
-    if (delta > 0) ++offset;
-    else if (offset) --offset;
-    arrange(monitor);
+    arrange(monitor, false, delta);
 }
 
 inline LRESULT CALLBACK dockProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
@@ -1073,20 +1111,22 @@ inline LRESULT CALLBACK dockProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM val
                 moveDockWindow(*dock, {x, y, x + dockSize, y + dockSize});
             }
         } else if (!dock->hovered && !dock->animating) {
+            if (dock->collapsed) {
+                dock->hovered = true;
+                animateDockHover(*dock);
+                return 0;
+            }
             TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
             if (TrackMouseEvent(&event)) {
                 dock->hovered = true;
-                if (dock->collapsed) animateDockHover(*dock);
-                else paintDock(*dock, dock->controlBounds);
+                paintDock(*dock, dock->controlBounds);
             }
         }
         return 0;
     case WM_MOUSELEAVE:
+        if (dock->collapsed || dock->animating) return 0;
         dock->hovered = false;
-        if (!dock->animating && !dock->pressed) {
-            if (dock->collapsed) animateDockHover(*dock);
-            else paintDock(*dock, dock->controlBounds);
-        }
+        if (!dock->pressed) paintDock(*dock, dock->controlBounds);
         return 0;
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
@@ -1101,10 +1141,6 @@ inline LRESULT CALLBACK dockProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM val
                 dock->anchor = snapDock(dock->controlBounds);
                 moveDockWindow(*dock, dock->anchor.bounds);
                 dock->hovered = GetCursorPos(&cursor) && PtInRect(&dock->anchor.bounds, cursor);
-                if (dock->hovered) {
-                    TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
-                    TrackMouseEvent(&event);
-                }
                 animateDockHover(*dock);
             } else if (activate) {
                 toggleDock(*dock);
@@ -1121,8 +1157,14 @@ inline LRESULT CALLBACK dockProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM val
         return 0;
     case WM_TIMER:
         if (key == dockTimer && dock->animating) updateDockFlight(*dock, GetTickCount64());
-        if (key == dockHoverTimer && dock->collapsed && !dock->animating && !dock->pressed)
-            updateDockHover(*dock, GetTickCount64());
+        if (key == dockHoverTimer && dock->collapsed && !dock->animating && !dock->pressed) {
+            if (dock->hovered && GetCursorPos(&cursor) && !insideDockHoverArea(*dock, cursor)) {
+                dock->hovered = false;
+                animateDockHover(*dock);
+            } else {
+                updateDockHover(*dock, GetTickCount64());
+            }
+        }
         return 0;
     }
     return DefWindowProcW(wnd, msg, key, value);
@@ -1239,7 +1281,7 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT msg, WPARAM key, LPARAM value) 
             ReleaseCapture();
             InvalidateRect(wnd, nullptr, FALSE);
             if (FAILED(dragImage(*active)) && IsWindow(wnd))
-                toast::show(wnd, L"无法拖出截图，请重试。", toast::Kind::Error);
+                toast::show(wnd, app_language::tr(L"Could not drag the screenshot. Try again."), toast::Kind::Error);
             return 0;
         }
         if (!card->hovered) {
@@ -1290,30 +1332,31 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT msg, WPARAM key, LPARAM value) 
             if (action == Copy) {
                 if (copy(*card)) {
                     showFeedback(*card, Copy);
-                    toast::show(wnd, L"截图已复制。", toast::Kind::Success);
+                    toast::show(wnd, app_language::tr(L"Screenshot copied."), toast::Kind::Success);
                 }
-                else toast::show(wnd, L"无法复制截图，请重试。", toast::Kind::Error);
+                else toast::show(wnd, app_language::tr(L"Could not copy the screenshot. Try again."), toast::Kind::Error);
             }
             if (action == Save) {
                 auto entry = std::find_if(cards.begin(), cards.end(),
                                           [card](const auto &item) { return item.get() == card; });
                 if (entry == cards.end()) return 0;
                 auto savedCard = *entry;
-                wchar_t path[MAX_PATH] = L"SCREEN.png";
+                wchar_t path[MAX_PATH] = L"VeilShot.png";
                 OPENFILENAMEW dialog{sizeof(dialog)};
                 dialog.hwndOwner = wnd;
-                dialog.lpstrFilter = L"PNG 图像\0*.png\0";
+                dialog.lpstrFilter = (app_language::isChinese() ? L"PNG 图像\0*.png\0" : L"PNG image\0*.png\0");
                 dialog.lpstrFile = path;
+                dialog.lpstrInitialDir = save_location::initialDirectory();
                 dialog.nMaxFile = MAX_PATH;
                 dialog.lpstrDefExt = L"png";
                 dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
                 if (GetSaveFileNameW(&dialog)) {
                     if (!savePng(savedCard->image, path))
-                        toast::show(wnd, L"无法保存截图，请重试。", toast::Kind::Error);
+                        toast::show(wnd, app_language::tr(L"Could not save the screenshot. Try again."), toast::Kind::Error);
                     else {
                         if (reinterpret_cast<Card *>(GetWindowLongPtrW(wnd, GWLP_USERDATA)) == savedCard.get())
                             showFeedback(*savedCard, Save);
-                        toast::show(wnd, L"截图已保存。", toast::Kind::Success);
+                        toast::show(wnd, app_language::tr(L"Screenshot saved."), toast::Kind::Success);
                     }
                 }
             }
@@ -1350,7 +1393,7 @@ inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor) {
     card->image = image;
     card->source = size;
     card->monitor = monitor;
-    card->window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, className, L"SCREEN",
+    card->window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, className, L"VeilShot",
                                   WS_POPUP, 0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), card.get());
     if (!card->window) return false;
     card->shadow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |

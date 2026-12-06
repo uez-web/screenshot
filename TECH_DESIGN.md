@@ -1,4 +1,4 @@
-# SCREEN Windows 离线截图与段落翻译工具技术设计
+# VeilShot Windows 离线截图与段落翻译工具技术设计
 
 设计稿 v0.1 · 依据 [产品需求文档 v1.1](PRD.md) · 面向桌面开发与测试
 
