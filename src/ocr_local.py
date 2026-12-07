@@ -8,6 +8,53 @@ import sys
 from unicodedata import east_asian_width
 
 
+# Limit repairs to a single line and to small gaps. Larger gaps can separate
+# independent columns, even when their contents resemble an address.
+INLINE_GAP = r"[ \t]?"
+DOMAIN_DOT = r"(?:\.(?![ \t])|[ \t]\.[ \t]?)"
+DOMAIN_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+DOMAIN = rf"{DOMAIN_LABEL}(?:{DOMAIN_DOT}{DOMAIN_LABEL})*{DOMAIN_DOT}[a-z]{{2,63}}\b"
+URL = (
+    rf"(?<![\w@.])(?:https?{INLINE_GAP}:{INLINE_GAP}/{INLINE_GAP}/{INLINE_GAP}|"
+    rf"(?=www{INLINE_GAP}\.|t{INLINE_GAP}\.{INLINE_GAP}me\b))"
+    rf"{DOMAIN}(?:{INLINE_GAP}/[^\s<>\"'，。；！？]*)?"
+)
+EMAIL = (
+    rf"(?<![\w.+@%-])[a-z0-9_+%-]+(?:{INLINE_GAP}\.{INLINE_GAP}[a-z0-9_+%-]+)*"
+    rf"(?:@{INLINE_GAP}|{INLINE_GAP}@){DOMAIN}"
+)
+HANDLE = rf"(?<![\w@.+%-])@{INLINE_GAP}[a-z][a-z0-9_]{{4,31}}(?![\w@]|\.[a-z])"
+PHONE = (
+    r"(?<![a-z0-9_.+/-])(?P<label>(?:手机号|手机|电话|(?:phone|mobile|tel)\b)[ \t]*[:：]?[ \t]*)?"
+    r"(?P<number>\+?[ \t]?(?:[0-9]+|\([0-9]{2,4}\)[ -]?[0-9]+)"
+    r"(?:[ -][0-9]+|[ -]?\([0-9]{2,4}\)[ -]?[0-9]+)*"
+    r")(?![a-z0-9_+-]|\.[0-9])"
+)
+ENTITIES = re.compile(rf"(?P<address>(?a:{URL}|{EMAIL}|{HANDLE}))|{PHONE}", re.IGNORECASE)
+HAN = r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
+CJK_OPEN = "[（［｛《〈「『【〔〖〘〚“‘]"
+CJK_CLOSE = "[，。！？、；：）］｝》〉」』】〕〗〙〛”’…]"
+CJK_SPACING = re.compile(
+    rf"(?<={HAN}) (?={HAN}|[,.;:!?])|(?<=[,.;:!?]) (?={HAN})|"
+    rf"(?<=[^\s]) (?={CJK_CLOSE})|(?<={CJK_OPEN}) (?=[^\s])|"
+    rf"(?<={CJK_CLOSE}) (?={HAN}|{CJK_OPEN})|(?<={HAN}) (?={CJK_OPEN})"
+)
+
+
+def normalize_entities(text):
+    def repair(match):
+        if match["address"]:
+            return re.sub(r"[ \t]", "", match[0])
+        number = match["number"].lstrip()
+        digits = re.sub(r"[^0-9]", "", number)
+        chinese_mobile = re.fullmatch(r"1[3-9][0-9]{9}", digits)
+        if not 7 <= len(digits) <= 15 or not (match["label"] or number.startswith("+") or chinese_mobile):
+            return match[0]
+        return match[0][:-len(number)] + ("+" if number.startswith("+") else "") + digits
+
+    return ENTITIES.sub(repair, text)
+
+
 def columns(text):
     return sum(2 if east_asian_width(char) in ("W", "F") else 1 for char in text)
 
@@ -77,6 +124,14 @@ def recover_faint_lines(ocr, image, lines, cv2, np):
 
 
 def text_layout(lines):
+    original_breaks = set()
+    for _, text, _, words in lines:
+        char_positions = [match.start() for match in re.finditer(r"\S", text)]
+        offset = 0
+        for word in words:
+            if 0 < offset < len(char_positions) and char_positions[offset] > char_positions[offset - 1] + 1:
+                original_breaks.add(id(word))
+            offset += sum(not char.isspace() for char in word[2])
     rows = [(top, bottom, words) for (_, top, _, bottom), _, _, words in lines]
     rows.sort(key=lambda row: (row[0] + row[1]) / 2)
     merged = []
@@ -105,7 +160,8 @@ def text_layout(lines):
         previous_row = top, bottom
         previous_word = None
         column = 0
-        for left, right, value in sorted(row, key=lambda word: word[0]):
+        for word in sorted(row, key=lambda word: word[0]):
+            left, right, value = word
             target = round((left - origin) / cell)
             spaces = target
             if previous_word:
@@ -117,12 +173,22 @@ def text_layout(lines):
                     is_latin_gap = (columns(prior_value[-1]) == columns(value[0]) == 1
                                     and (prior_value[-1].isalnum() or prior_value[-1] in ",.;:!?)]")
                                     and value[0].isalnum())
-                    spaces = int(is_latin_gap or gap >= 0.8 * cell)
+                    before, after = prior_value[-1], value[0]
+                    mixed_ascii = (
+                        before.isascii() and after.isascii()
+                        and ((before.isalpha() and after.isdigit())
+                             or (before.isdigit() and after.isalpha()))
+                    )
+                    single_fragments = len(prior_value) == len(value) == 1
+                    geometric_gap = mixed_ascii or single_fragments
+                    spaces = int(gap >= (0.35 if geometric_gap else 0.8) * cell
+                                 or (is_latin_gap and not geometric_gap)
+                                 or (id(word) in original_breaks and gap >= 0.2 * cell))
             spaces = max(0, min(512, spaces))
             result.extend((" " * spaces, value))
             column += spaces + columns(value)
             previous_word = right, value
-    return "".join(result)
+    return normalize_entities(CJK_SPACING.sub("", "".join(result)))
 
 
 def article_text(lines):
