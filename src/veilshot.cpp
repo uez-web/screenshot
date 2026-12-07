@@ -2722,6 +2722,15 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         auto &cards = capture_cards::cards;
         if (cards.size() != 1) return 11;
         auto &first = *cards.front();
+        auto &dock = capture_cards::docks.at(first.monitor);
+        valid = valid && dock.collapsed && IsWindowVisible(dock.window) && first.incomingToDock;
+        capture_cards::updateIncomingDockFlight(first, first.motionStart + capture_cards::dockFlightMs);
+        valid = valid && !IsWindowVisible(first.window);
+        const auto finishDock = [&] {
+            capture_cards::updateDockFlight(dock, dock.started + capture_cards::dockFlightMs + 144);
+        };
+        capture_cards::toggleDock(dock);
+        finishDock();
         RECT left{}, right{}, second{};
         GetWindowRect(first.window, &left);
         RECT cardArea = capture_cards::workArea(first.monitor);
@@ -2767,13 +2776,9 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
                 (GetWindowLongPtrW(nextCard.window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
                 IsWindowVisible(nextCard.shadow) && nextCard.shadowSize.cx > 0 &&
                 nextCard.renderedSize.cx == second.right - second.left;
-        auto &dock = capture_cards::docks.at(first.monitor);
         const auto beforeDock = cards.size();
         capture_cards::toggleDock(dock);
         valid = valid && dock.collapsed && dock.animating && first.dockPreview && nextCard.dockPreview;
-        const auto finishDock = [&] {
-            capture_cards::updateDockFlight(dock, dock.started + capture_cards::dockFlightMs + 144);
-        };
         finishDock();
         valid = valid && !dock.animating && cards.size() == beforeDock && IsWindowVisible(dock.window) &&
                 !IsWindowVisible(first.window) && !IsWindowVisible(nextCard.shadow) &&
@@ -2869,6 +2874,9 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         if (cards.size() != 2) return 16;
         auto &floating = *cards.front();
         auto &leftCard = *cards.back();
+        valid = valid && dock.collapsed && leftCard.incomingToDock;
+        capture_cards::toggleDock(dock);
+        finishDock();
         RECT pinnedClient{};
         GetClientRect(floating.window, &pinnedClient);
         valid = valid && capture_cards::hitButton(floating, pinnedClient, {12, 12}) == capture_cards::Close &&
@@ -3843,7 +3851,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
         if (!capture_cards::cards.empty()) {
             const auto &longCard = *capture_cards::cards.back();
             valid = valid && longCard.source.cx == 184 && longCard.source.cy == 112 &&
-                    longCard.motion == capture_cards::Motion::Entering && longCard.entryOrigin.left == 40;
+                    longCard.incomingToDock && longCard.entryOrigin.left == 40;
         }
         capture_cards::shutdown();
         closeFrame();
@@ -3930,7 +3938,7 @@ int WINAPI wWinMain(_In_ HINSTANCE app, _In_opt_ HINSTANCE, _In_ PWSTR args, _In
             if (!capture_cards::cards.empty()) {
                 const auto &newCard = *capture_cards::cards.back();
                 valid = valid && newCard.source.cx == 220 && newCard.source.cy == 130 &&
-                        newCard.motion == capture_cards::Motion::Entering && !IsRectEmpty(&newCard.entryOrigin);
+                        newCard.incomingToDock && !IsRectEmpty(&newCard.entryOrigin);
             }
             capture_cards::shutdown();
         }

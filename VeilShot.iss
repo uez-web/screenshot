@@ -54,6 +54,7 @@ Type: files; Name: "{userprograms}\SCREEN.lnk"
 
 [Icons]
 Name: "{userprograms}\VeilShot"; Filename: "{app}\VeilShot.exe"
+Name: "{userdesktop}\VeilShot"; Filename: "{app}\VeilShot.exe"
 
 [Run]
 Filename: "{app}\VeilShot.exe"; Description: "{cm:LaunchProgram,VeilShot}"; Flags: nowait postinstall skipifsilent

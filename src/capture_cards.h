@@ -80,7 +80,7 @@ struct Dock {
     RECT controlBounds{};
     RECT hoverFrom{}, hoverTo{};
     POINT press{}, grab{};
-    bool collapsed{}, animating{}, dragging{}, pressed{}, hovered{};
+    bool collapsed{true}, animating{}, dragging{}, pressed{}, hovered{};
     ULONGLONG started{};
     ULONGLONG hoverStarted{};
 };
@@ -258,6 +258,7 @@ inline void hideCard(Card &card) {
 }
 
 inline void paintDock(Dock &dock, RECT bounds);
+inline DockAnchor snapDock(RECT bounds);
 inline RECT dockIconBounds(const Dock &dock, bool revealed);
 
 inline void place(Card &card, bool raise = true) {
@@ -377,7 +378,7 @@ inline void arrange(HMONITOR monitor, bool prepareExpansion = false, int scrollS
         }
     };
     if (!dock || !dock->animating || prepareExpansion) {
-        if (dock && dock->collapsed && !prepareExpansion) {
+        if (dock && dock->window && dock->collapsed && !prepareExpansion) {
             for (auto card : left) {
                 card->layout = {};
                 if (!card->incomingToDock) hideCard(*card);
@@ -390,13 +391,15 @@ inline void arrange(HMONITOR monitor, bool prepareExpansion = false, int scrollS
     if (!scrollStep && dock && dock->window && !dock->animating && !prepareExpansion) {
         if (left.empty()) {
             ShowWindow(dock->window, SW_HIDE);
-            dock->collapsed = false;
+            dock->collapsed = true;
         } else if (!dock->dragging) {
             const LONG bottom = area.bottom - margin;
             const int buttonWidth = ui_button::textButtonWidth(app_language::tr(collapseLabel), Gdiplus::FontStyleRegular) +
                                            collapseIconWidth + collapseIconGap;
             const LONG controlLeft = area.left + margin + (std::min(previewWidth, availableWidth) - buttonWidth) / 2;
             RECT control{controlLeft, bottom - ui_button::textButtonHeight, controlLeft + buttonWidth, bottom};
+            if (dock->collapsed && IsRectEmpty(&dock->anchor.bounds))
+                dock->anchor = snapDock({area.left, bottom - dockSize, area.left + dockSize, bottom});
             SetWindowTextW(dock->window, dock->collapsed ? app_language::tr(L"Expand screenshots") : app_language::tr(collapseLabel));
             if (!dock->collapsed || !IsWindowVisible(dock->window))
                 paintDock(*dock, dock->collapsed ? dockIconBounds(*dock, dock->hovered) : control);
@@ -1466,6 +1469,7 @@ inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor, RECT e
     card->image = image;
     card->source = size;
     card->monitor = monitor;
+    if (parent) card->entryOrigin = entryOrigin;
     card->window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, className, L"VeilShot",
                                   WS_POPUP, 0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), card.get());
     if (!card->window) return false;
@@ -1475,13 +1479,12 @@ inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor, RECT e
                                    GetModuleHandleW(nullptr), nullptr);
     cards.push_back(std::move(card));
     previewOffset[monitor] = 0;
-    const auto dock = docks.find(monitor);
-    const bool collapsed = dock != docks.end() && dock->second.collapsed;
-    if (parent && (dock == docks.end() || (!dock->second.collapsed && !dock->second.animating)) &&
-        startMotion(*cards.back(), Motion::Entering))
-        cards.back()->entryOrigin = entryOrigin;
+    const auto &dock = getDock(monitor, parent);
+    const bool collapsed = dock.window && dock.collapsed;
+    if (parent && !collapsed && !dock.animating)
+        startMotion(*cards.back(), Motion::Entering);
     arrange(monitor);
-    if (parent && collapsed) startIncomingDockFlight(*cards.back(), entryOrigin);
+    if (collapsed) startIncomingDockFlight(*cards.back(), entryOrigin);
     return true;
 }
 
