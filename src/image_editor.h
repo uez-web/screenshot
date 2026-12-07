@@ -70,6 +70,7 @@ struct Hooks {
     void (*capture)();
     void (*newDocument)();
     bool (*done)(HGLOBAL);
+    void (*translate)(bool) = nullptr;
 };
 enum SettingsSection { SystemSettings, ShortcutSettings, ScreenshotHistory, SettingsSectionCount };
 struct MosaicCell { Rect bounds; Color color; };
@@ -122,6 +123,7 @@ struct CropSession {
 };
 struct Editor {
     Hooks hooks{};
+    bool selectionMode{};
     HWND window{}, output{}, outputCopy{}, tooltip{}, shadow{}, pickerWindow{};
     HWND settingsPanels[SettingsSectionCount]{};
     int settingsContentHeight[SettingsSectionCount]{};
@@ -194,10 +196,27 @@ struct Editor {
     std::wstring outputText;
 };
 inline Editor state;
+inline Editor *currentEditor = &state;
+inline constexpr wchar_t editorProperty[] = L"VeilShot.Editor";
 
-inline int imageWidth() { return int(state.image->GetWidth()); }
-inline int imageHeight() { return int(state.image->GetHeight()); }
-inline Bitmap &viewImage() { return state.crop.rotated ? *state.crop.rotated : *state.image; }
+inline Editor &editor() { return *currentEditor; }
+
+class EditorScope {
+    Editor *previous = currentEditor;
+public:
+    explicit EditorScope(Editor &instance) { currentEditor = &instance; }
+    explicit EditorScope(HWND window) {
+        auto instance = static_cast<Editor *>(GetPropW(window, editorProperty));
+        currentEditor = instance ? instance : &state;
+    }
+    ~EditorScope() { currentEditor = previous; }
+    EditorScope(const EditorScope &) = delete;
+    EditorScope &operator=(const EditorScope &) = delete;
+};
+
+inline int imageWidth() { return int(editor().image->GetWidth()); }
+inline int imageHeight() { return int(editor().image->GetHeight()); }
+inline Bitmap &viewImage() { return editor().crop.rotated ? *editor().crop.rotated : *editor().image; }
 inline SIZE viewImageSize() { return {LONG(viewImage().GetWidth()), LONG(viewImage().GetHeight())}; }
 
 inline Color swatchColor(size_t index) {
@@ -205,7 +224,7 @@ inline Color swatchColor(size_t index) {
     return Color(GetRValue(rgb), GetGValue(rgb), GetBValue(rgb));
 }
 
-inline Color annotationColor() { return swatchColor(state.colorIndex); }
+inline Color annotationColor() { return swatchColor(editor().colorIndex); }
 
 inline void fill(HDC dc, const RECT &r, COLORREF color) {
     SetDCBrushColor(dc, color);
@@ -242,7 +261,7 @@ inline void label(Graphics &g, const wchar_t *text, RectF r, float size, Color c
 }
 
 inline std::wstring zoomButtonText() {
-    return std::to_wstring(std::max(1L, std::lround(state.viewScale * 100))) + L"%";
+    return std::to_wstring(std::max(1L, std::lround(editor().viewScale * 100))) + L"%";
 }
 
 inline std::wstring imageSizeText() {
@@ -339,8 +358,12 @@ inline void icon(Graphics &g, Tool tool, Color color) {
         break;
     }
     case Highlighter: {
-        ui_button::fillCapsule(g, brush, 0.5f, 4.5f, 19, 11, 4);
-        ui_button::fillCapsule(g, brush, 3, 1, 14, 18, 4.5f);
+        // Fill the combined silhouette once so disabled alpha cannot build up at the overlap.
+        GraphicsPath silhouette(FillModeWinding);
+        ui_button::roundedRectPath(silhouette, {0.5f, 4.5f, 19, 11}, 4);
+        silhouette.StartFigure();
+        ui_button::roundedRectPath(silhouette, {3, 1, 14, 18}, 4.5f);
+        g.FillPath(&brush, &silhouette);
         Color contrast;
         contrast.SetFromCOLORREF(color.GetR() > 128 ? theme::primary : theme::background);
         ui_button::IconPen letterPen(Color(color.GetA(), contrast.GetR(), contrast.GetG(), contrast.GetB()), 1.5f);
@@ -370,7 +393,7 @@ inline void icon(Graphics &g, Tool tool, Color color) {
         g.DrawLine(&p, 4, 13, 16, 13);
         break;
     case MaximizeWindow:
-        if (IsZoomed(state.window)) {
+        if (IsZoomed(editor().window)) {
             Point back[] = {{7, 4}, {16, 4}, {16, 13}};
             g.DrawLines(&p, back, ARRAYSIZE(back));
             ui_button::drawRoundedIconRect(g, p, {4, 7, 9, 9}, 1.75f);
@@ -478,8 +501,8 @@ constexpr int textBoxInset = 10;
 constexpr int textBoxVerticalInset = 7;
 
 inline void syncTextInputFont() {
-    int fontHeight = -std::max(1, MulDiv(annotationFontSize, state.view.bottom - state.view.top, imageHeight()));
-    if (state.textFontHeight == fontHeight) return;
+    int fontHeight = -std::max(1, MulDiv(annotationFontSize, editor().view.bottom - editor().view.top, imageHeight()));
+    if (editor().textFontHeight == fontHeight) return;
     LOGFONTW settings{};
     wcscpy_s(settings.lfFaceName, annotationFontFamily);
     settings.lfHeight = fontHeight;
@@ -489,169 +512,173 @@ inline void syncTextInputFont() {
     settings.lfQuality = ANTIALIASED_QUALITY;
     HFONT font = CreateFontIndirectW(&settings);
     if (!font) return;
-    SendMessageW(state.textInput, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
-    if (state.textFont) DeleteObject(state.textFont);
-    state.textFont = font;
-    state.textFontHeight = fontHeight;
+    SendMessageW(editor().textInput, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    if (editor().textFont) DeleteObject(editor().textFont);
+    editor().textFont = font;
+    editor().textFontHeight = fontHeight;
 }
 
 inline void resetTextBackdrop() {
-    if (state.textBackdrop) DeleteObject(state.textBackdrop);
-    state.textBackdrop = nullptr;
+    if (editor().textBackdrop) DeleteObject(editor().textBackdrop);
+    editor().textBackdrop = nullptr;
 }
 
 inline void positionTextControl() {
-    const RECT &box = state.textBox;
+    const RECT &box = editor().textBox;
     resetTextBackdrop();
-    SetWindowPos(state.textInput, nullptr, box.left + textBoxInset, box.top + textBoxVerticalInset,
+    SetWindowPos(editor().textInput, nullptr, box.left + textBoxInset, box.top + textBoxVerticalInset,
                  box.right - box.left - 2 * textBoxInset, box.bottom - box.top - 2 * textBoxVerticalInset,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-    InvalidateRect(state.textInput, nullptr, TRUE);
+    InvalidateRect(editor().textInput, nullptr, TRUE);
 }
 
 inline void placeTextBox(int boxWidth, int boxHeight) {
-    const RECT &view = state.view;
-    const RECT &canvas = state.canvas;
-    int x = view.left + MulDiv(state.textAnchor.x, view.right - view.left, imageWidth());
-    int y = view.top + MulDiv(state.textAnchor.y, view.bottom - view.top, imageHeight());
+    const RECT &view = editor().view;
+    const RECT &canvas = editor().canvas;
+    int x = view.left + MulDiv(editor().textAnchor.x, view.right - view.left, imageWidth());
+    int y = view.top + MulDiv(editor().textAnchor.y, view.bottom - view.top, imageHeight());
     x = std::clamp(x, int(canvas.left), int(std::max(canvas.left, canvas.right - boxWidth)));
     y = std::clamp(y, int(canvas.top), int(std::max(canvas.top, canvas.bottom - boxHeight)));
-    const RECT previous = state.textBox;
-    state.textBox = {x, y, x + boxWidth, y + boxHeight};
-    if (EqualRect(&previous, &state.textBox)) return;
-    if (!state.textDragPreview) positionTextControl();
-    InvalidateRect(state.window, &previous, FALSE);
-    InvalidateRect(state.window, &state.textBox, FALSE);
+    const RECT previous = editor().textBox;
+    editor().textBox = {x, y, x + boxWidth, y + boxHeight};
+    if (EqualRect(&previous, &editor().textBox)) return;
+    if (!editor().textDragPreview) positionTextControl();
+    InvalidateRect(editor().window, &previous, FALSE);
+    InvalidateRect(editor().window, &editor().textBox, FALSE);
 }
 
 inline void restoreTextControlAfterDrag() {
-    if (!state.textDragPreview) return;
-    state.textDragPreview = false;
+    if (!editor().textDragPreview) return;
+    editor().textDragPreview = false;
     positionTextControl();
-    ShowWindow(state.textInput, SW_SHOWNA);
-    InvalidateRect(state.window, &state.textBox, FALSE);
+    ShowWindow(editor().textInput, SW_SHOWNA);
+    InvalidateRect(editor().window, &editor().textBox, FALSE);
 }
 
 inline void layoutTextInput() {
-    if (!state.textInput || IsRectEmpty(&state.view)) return;
+    if (!editor().textInput || IsRectEmpty(&editor().view)) return;
     syncTextInputFont();
-    const RECT &canvas = state.canvas;
+    const RECT &canvas = editor().canvas;
     wchar_t text[1001]{};
-    int length = GetWindowTextW(state.textInput, text, ARRAYSIZE(text));
+    int length = GetWindowTextW(editor().textInput, text, ARRAYSIZE(text));
     RECT measured{};
     TEXTMETRICW metrics{};
-    HDC dc = GetDC(state.textInput);
+    HDC dc = GetDC(editor().textInput);
     if (dc) {
-        auto font = reinterpret_cast<HFONT>(SendMessageW(state.textInput, WM_GETFONT, 0, 0));
+        auto font = reinterpret_cast<HFONT>(SendMessageW(editor().textInput, WM_GETFONT, 0, 0));
         auto previous = font ? SelectObject(dc, font) : nullptr;
         GetTextMetricsW(dc, &metrics);
         if (length) DrawTextW(dc, text, length, &measured, DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS);
         if (previous) SelectObject(dc, previous);
-        ReleaseDC(state.textInput, dc);
+        ReleaseDC(editor().textInput, dc);
     }
     const int boxWidth = std::clamp(int(measured.right) + 2 * textBoxInset + 4, 100,
                                     int(std::max(100L, canvas.right - canvas.left)));
     const int maxHeight = std::max(40L, canvas.bottom - canvas.top);
-    const RECT previous = state.textBox;
+    const RECT previous = editor().textBox;
     int boxHeight = std::clamp(int(previous.bottom - previous.top), 40, maxHeight);
     if (boxWidth != previous.right - previous.left) {
         // Let the native edit control wrap at the new width before counting lines.
-        SetWindowPos(state.textInput, nullptr, 0, 0, boxWidth - 2 * textBoxInset,
+        SetWindowPos(editor().textInput, nullptr, 0, 0, boxWidth - 2 * textBoxInset,
                      boxHeight - 2 * textBoxVerticalInset, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
     }
-    int lines = int(SendMessageW(state.textInput, EM_GETLINECOUNT, 0, 0));
+    int lines = int(SendMessageW(editor().textInput, EM_GETLINECOUNT, 0, 0));
     boxHeight = std::clamp(lines * int(std::max(1L, metrics.tmHeight)) + 2 * textBoxVerticalInset + 2, 40, maxHeight);
     placeTextBox(boxWidth, boxHeight);
     // The native edit paints transparent glyphs over the canvas. Erase old
     // glyphs even when the new text fits in the same box.
-    if (EqualRect(&previous, &state.textBox)) InvalidateRect(state.textInput, nullptr, TRUE);
+    if (EqualRect(&previous, &editor().textBox)) InvalidateRect(editor().textInput, nullptr, TRUE);
 }
 
 inline bool layoutImageView(const POINT *zoomAnchor = nullptr, bool canvasChanged = false) {
     RECT fit{};
-    if (state.image) {
-        const RECT &viewport = state.canvas;
+    if (editor().image) {
+        const RECT &viewport = editor().canvas;
         const int availableW = std::max(1L, viewport.right - viewport.left);
         const int availableH = std::max(1L, viewport.bottom - viewport.top);
         const SIZE bitmapSize = viewImageSize();
-        const int inset = state.crop.active ? 36 : 0;
-        state.viewScale = state.zoom > 0 ? state.zoom :
+        const int inset = editor().crop.active ? 36 : 0;
+        editor().viewScale = editor().zoom > 0 ? editor().zoom :
             std::min({double(std::max(1, availableW - inset)) / bitmapSize.cx,
                       double(std::max(1, availableH - inset)) / bitmapSize.cy, 1.0});
-        const int w = std::max(1, int(std::lround(bitmapSize.cx * state.viewScale)));
-        const int h = std::max(1, int(std::lround(bitmapSize.cy * state.viewScale)));
+        const int w = std::max(1, int(std::lround(bitmapSize.cx * editor().viewScale)));
+        const int h = std::max(1, int(std::lround(bitmapSize.cy * editor().viewScale)));
         const int centerX = (viewport.left + viewport.right - w) / 2;
         const int centerY = (viewport.top + viewport.bottom - h) / 2;
-        int left = centerX + state.viewOffset.x, top = centerY + state.viewOffset.y;
-        if (zoomAnchor && !IsRectEmpty(&state.view)) {
-            left = zoomAnchor->x - MulDiv(zoomAnchor->x - state.view.left, w, state.view.right - state.view.left);
-            top = zoomAnchor->y - MulDiv(zoomAnchor->y - state.view.top, h, state.view.bottom - state.view.top);
+        int left = centerX + editor().viewOffset.x, top = centerY + editor().viewOffset.y;
+        if (zoomAnchor && !IsRectEmpty(&editor().view)) {
+            left = zoomAnchor->x - MulDiv(zoomAnchor->x - editor().view.left, w, editor().view.right - editor().view.left);
+            top = zoomAnchor->y - MulDiv(zoomAnchor->y - editor().view.top, h, editor().view.bottom - editor().view.top);
         }
         left = w > availableW ? std::clamp(left, int(viewport.right - w), int(viewport.left)) : centerX;
         top = h > availableH ? std::clamp(top, int(viewport.bottom - h), int(viewport.top)) : centerY;
-        state.viewOffset = {left - centerX, top - centerY};
+        editor().viewOffset = {left - centerX, top - centerY};
         fit = {left, top, left + w, top + h};
     }
-    if (EqualRect(&fit, &state.view) && !canvasChanged) return false;
-    state.preview.reset();
-    state.view = fit;
+    if (EqualRect(&fit, &editor().view) && !canvasChanged) return false;
+    editor().preview.reset();
+    editor().view = fit;
     resetTextBackdrop();
     layoutTextInput();
-    if (state.textInput) InvalidateRect(state.textInput, nullptr, TRUE);
+    if (editor().textInput) InvalidateRect(editor().textInput, nullptr, TRUE);
     return true;
 }
 
 inline void presentSettings();
 
 inline void positionSettings(ULONGLONG now) {
-    if (state.visibleSettings < 0) return;
-    const bool exiting = state.visibleSettings != state.activeSettings;
-    HWND pane = state.settingsPanels[state.visibleSettings];
-    RECT position = state.settingsCard;
-    const float t = state.settingsSlideStart ?
-        std::min(1.0f, float(now - state.settingsSlideStart) / settingsSlideMs) : 1.0f;
+    if (editor().visibleSettings < 0) return;
+    const bool exiting = editor().visibleSettings != editor().activeSettings;
+    HWND pane = editor().settingsPanels[editor().visibleSettings];
+    RECT position = editor().settingsCard;
+    const float t = editor().settingsSlideStart ?
+        std::min(1.0f, float(now - editor().settingsSlideStart) / settingsSlideMs) : 1.0f;
     if (t >= 1) {
-        KillTimer(state.window, settingsSlideTimer);
-        state.settingsSlideStart = 0;
+        KillTimer(editor().window, settingsSlideTimer);
+        editor().settingsSlideStart = 0;
         if (exiting) {
             ShowWindow(pane, SW_HIDE);
-            RECT repaint = state.settingsPosition;
+            RECT repaint = editor().settingsPosition;
             InflateRect(&repaint, shadowSpread, shadowSpread + shadowDrop);
-            state.visibleSettings = -1;
-            state.settingsPosition = {};
-            InvalidateRect(state.window, &repaint, FALSE);
-            if (state.activeSettings >= 0) presentSettings();
+            editor().visibleSettings = -1;
+            editor().settingsPosition = {};
+            InvalidateRect(editor().window, &repaint, FALSE);
+            if (editor().activeSettings >= 0) presentSettings();
             return;
         }
     } else {
         const int target = exiting ? int(position.right - position.left) + footerInset : 0;
         const float remaining = 1.0f - t;
         const float progress = exiting ? t * t : 1.0f - remaining * remaining * remaining;
-        const int shift = int(std::lround(state.settingsSlideFrom + (target - state.settingsSlideFrom) * progress));
+        const int shift = int(std::lround(editor().settingsSlideFrom + (target - editor().settingsSlideFrom) * progress));
         OffsetRect(&position, shift, 0);
     }
-    if (EqualRect(&position, &state.settingsPosition)) return;
+    if (EqualRect(&position, &editor().settingsPosition)) return;
     const LONG w = position.right - position.left, h = position.bottom - position.top;
-    if (w != state.settingsPosition.right - state.settingsPosition.left ||
-        h != state.settingsPosition.bottom - state.settingsPosition.top) {
+    if (w != editor().settingsPosition.right - editor().settingsPosition.left ||
+        h != editor().settingsPosition.bottom - editor().settingsPosition.top) {
         // The parent paints the antialiased contour, leaving the child inside it.
         const int corner = 2 * capture_cards::cardRadius + 4;
         if (HRGN region = CreateRoundRectRgn(0, 0, w, h, corner, corner))
             if (!SetWindowRgn(pane, region, FALSE)) DeleteObject(region);
     }
     RECT repaint{};
-    UnionRect(&repaint, &state.settingsPosition, &position);
+    UnionRect(&repaint, &editor().settingsPosition, &position);
     InflateRect(&repaint, shadowSpread, shadowSpread + shadowDrop);
-    state.settingsPosition = position;
+    editor().settingsPosition = position;
     SetWindowPos(pane, HWND_TOP, position.left, position.top, w, h, SWP_NOACTIVATE);
-    InvalidateRect(state.window, &repaint, FALSE);
+    InvalidateRect(editor().window, &repaint, FALSE);
 }
 
 inline void layout(const POINT *zoomAnchor = nullptr) {
+    if (editor().selectionMode) {
+        layoutTextInput();
+        return;
+    }
     RECT client{};
-    GetClientRect(state.window, &client);
-    const RECT oldCanvas = state.canvas;
-    state.buttons.fill(RECT{});
+    GetClientRect(editor().window, &client);
+    const RECT oldCanvas = editor().canvas;
+    editor().buttons.fill(RECT{});
     constexpr int buttonWidth = preferredButtonWidth;
     const int windowControlsLeft = client.right - 8 - 3 * (buttonWidth + 2);
     int x = 46, y = toolTop;
@@ -662,9 +689,9 @@ inline void layout(const POINT *zoomAnchor = nullptr) {
             y += toolRowPitch;
         }
     };
-    if (state.crop.active) {
+    if (editor().crop.active) {
         auto button = [&](Tool tool, int controlWidth, int gap) {
-            state.buttons[tool] = {x, y, x + controlWidth, y + toolSize};
+            editor().buttons[tool] = {x, y, x + controlWidth, y + toolSize};
             x += controlWidth + gap;
         };
         button(Crop, buttonWidth, groupGap + groupPadding);
@@ -672,7 +699,7 @@ inline void layout(const POINT *zoomAnchor = nullptr) {
             button(tool, ui_button::textButtonWidth(app_language::tr(labels[tool]), FontStyleRegular), 1);
         x += groupPadding + groupGap;
         button(CropRotate, buttonWidth, groupGap);
-        state.cropSize = {x, y, x + 180, y + toolSize};
+        editor().cropSize = {x, y, x + 180, y + toolSize};
         const int cancelWidth = ui_button::textButtonWidth(app_language::tr(labels[CropCancel]), FontStyleRegular);
         const int applyWidth = ui_button::textButtonWidth(app_language::tr(labels[CropApply]), FontStyleRegular);
         x = windowControlsLeft - groupGap - cancelWidth - applyWidth - 6;
@@ -681,13 +708,13 @@ inline void layout(const POINT *zoomAnchor = nullptr) {
         const int resetWidth = ui_button::textButtonWidth(app_language::tr(labels[CropReset]), FontStyleRegular);
         const int right = client.right - footerInset;
         const int bottom = client.bottom - footerInset;
-        state.buttons[CropReset] = {right - resetWidth, bottom - toolSize, right, bottom};
+        editor().buttons[CropReset] = {right - resetWidth, bottom - toolSize, right, bottom};
     } else {
         for (auto group : toolGroups) {
             reserveGroup((group.last - group.first + 1) * (buttonWidth + 1) + 2 * groupPadding);
             x += groupPadding;
             for (int i = group.first; i <= group.last; ++i) {
-                state.buttons[i] = {x, y, x + buttonWidth, y + toolSize};
+                editor().buttons[i] = {x, y, x + buttonWidth, y + toolSize};
                 x += buttonWidth + 1;
             }
             x += groupPadding + groupGap;
@@ -695,86 +722,87 @@ inline void layout(const POINT *zoomAnchor = nullptr) {
         const int saveWidth = ui_button::textButtonWidth(app_language::tr(saveButtonText), FontStyleRegular);
         const int doneWidth = ui_button::textButtonWidth(app_language::tr(doneButtonText), FontStyleRegular);
         reserveGroup(saveWidth + doneWidth + 6);
-        state.buttons[Save] = {x, y, x + saveWidth, y + toolSize};
+        editor().buttons[Save] = {x, y, x + saveWidth, y + toolSize};
         x += saveWidth + 6;
-        state.buttons[Done] = {x, y, x + doneWidth, y + toolSize};
+        editor().buttons[Done] = {x, y, x + doneWidth, y + toolSize};
     }
-    state.toolbarBottom = toolbarHeight + y - toolTop;
+    editor().toolbarBottom = toolbarHeight + y - toolTop;
     x = windowControlsLeft;
     for (int i = MinimizeWindow; i <= CloseWindow; ++i) {
-        state.buttons[i] = {x, toolTop, x + buttonWidth, toolTop + toolSize};
+        editor().buttons[i] = {x, toolTop, x + buttonWidth, toolTop + toolSize};
         x += buttonWidth + 2;
     }
-    state.canvas = {0, state.toolbarBottom, client.right, client.bottom};
+    editor().canvas = {0, editor().toolbarBottom, client.right, client.bottom};
     const LONG floatingPanelBottom = client.bottom - footerInset - toolSize - 2 * groupVerticalPadding - footerInset;
-    if (state.panelVisible) {
+    if (editor().panelVisible) {
         const LONG panelRight = client.right - footerInset;
-        const LONG panelTop = state.toolbarBottom + footerInset;
-        state.panel = {panelRight - 308, panelTop, panelRight, floatingPanelBottom};
+        const LONG panelTop = editor().toolbarBottom + footerInset;
+        editor().panel = {panelRight - 308, panelTop, panelRight, floatingPanelBottom};
         const int right = panelRight - translation_panel::panelPadding;
         constexpr int size = translation_panel::headerButtonSize;
-        state.panelClose = {right - size, panelTop + 7, right, panelTop + 7 + size};
-        state.canvas.right = state.panel.left;
-        const int left = state.panel.left + translation_panel::panelPadding;
-        SetWindowPos(state.outputCopy, nullptr, left, panelTop + 7, size, size,
+        editor().panelClose = {right - size, panelTop + 7, right, panelTop + 7 + size};
+        editor().canvas.right = editor().panel.left;
+        const int left = editor().panel.left + translation_panel::panelPadding;
+        SetWindowPos(editor().outputCopy, nullptr, left, panelTop + 7, size, size,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        const RECT body = translation_panel::bodyBounds(state.panel);
-        SetWindowPos(state.output, nullptr, body.left, body.top, std::max(1L, body.right - body.left),
+        const RECT body = translation_panel::bodyBounds(editor().panel);
+        SetWindowPos(editor().output, nullptr, body.left, body.top, std::max(1L, body.right - body.left),
                      std::max(1L, body.bottom - body.top), SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    if (state.visibleSettings >= 0) {
+    if (editor().visibleSettings >= 0) {
         const LONG right = client.right - footerInset;
         const LONG bottom = floatingPanelBottom;
-        const LONG top = std::max(state.toolbarBottom + LONG(footerInset),
-                                  bottom - state.settingsContentHeight[state.visibleSettings]);
-        const LONG paneWidth = std::min<LONG>(state.settingsContentWidth[state.visibleSettings], right - footerInset);
-        state.settingsCard = {right - paneWidth, std::min(top, bottom - 1),
+        const LONG top = std::max(editor().toolbarBottom + LONG(footerInset),
+                                  bottom - editor().settingsContentHeight[editor().visibleSettings]);
+        const LONG paneWidth = std::min<LONG>(editor().settingsContentWidth[editor().visibleSettings], right - footerInset);
+        editor().settingsCard = {right - paneWidth, std::min(top, bottom - 1),
                               right, bottom};
         positionSettings(GetTickCount64());
     }
-    for (int i = 0; !state.crop.active && i < SettingsSectionCount; ++i) {
+    for (int i = 0; !editor().crop.active && i < SettingsSectionCount; ++i) {
         const int right = client.right - footerInset - groupPadding - i * (preferredButtonWidth + footerSegmentGap);
         const int bottom = client.bottom - footerInset - groupVerticalPadding;
-        state.buttons[SystemSettingsButton + i] = {right - preferredButtonWidth, bottom - toolSize, right, bottom};
+        editor().buttons[SystemSettingsButton + i] = {right - preferredButtonWidth, bottom - toolSize, right, bottom};
     }
-    layoutImageView(zoomAnchor, !EqualRect(&oldCanvas, &state.canvas));
+    layoutImageView(zoomAnchor, !EqualRect(&oldCanvas, &editor().canvas));
     const int zoomWidth = ui_button::textButtonWidth(zoomButtonText().c_str(), FontStyleBold);
     const LONG zoomBottom = client.bottom - footerInset - groupVerticalPadding;
     const LONG zoomLeft = footerInset + groupPadding;
-    state.zoomButton = {zoomLeft, zoomBottom - zoomButtonHeight, zoomLeft + zoomWidth, zoomBottom};
-    const LONG sizeLeft = state.zoomButton.right + footerSegmentGap;
-    const int sizeWidth = state.image && !state.crop.active ?
+    editor().zoomButton = {zoomLeft, zoomBottom - zoomButtonHeight, zoomLeft + zoomWidth, zoomBottom};
+    const LONG sizeLeft = editor().zoomButton.right + footerSegmentGap;
+    const int sizeWidth = editor().image && !editor().crop.active ?
         ui_button::textButtonWidth(imageSizeText().c_str(), FontStyleRegular, imageSizeFontSize) : 0;
-    state.imageSizeBounds = {sizeLeft, state.zoomButton.top, sizeLeft + sizeWidth, zoomBottom};
-    if (state.tooltip) {
+    editor().imageSizeBounds = {sizeLeft, editor().zoomButton.top, sizeLeft + sizeWidth, zoomBottom};
+    if (editor().tooltip) {
         for (UINT_PTR i = 0; i < ToolCount; ++i) {
             TOOLINFOW tip{sizeof(tip)};
-            tip.hwnd = state.window;
+            tip.hwnd = editor().window;
             tip.uId = i + 1;
-            tip.rect = state.buttons[i];
-            SendMessageW(state.tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tip));
+            tip.rect = editor().buttons[i];
+            SendMessageW(editor().tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tip));
         }
     }
 }
 
 inline void setZoom(double scale, const POINT *zoomAnchor = nullptr) {
-    state.zoom = scale;
-    if (!zoomAnchor) state.viewOffset = {};
+    editor().zoom = scale;
+    if (!zoomAnchor) editor().viewOffset = {};
     layout(zoomAnchor);
-    InvalidateRect(state.window, nullptr, FALSE);
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline bool canZoom() {
-    return state.image && !state.dragging && !state.draggingText && state.movingShape == noShape &&
-           !state.resizeEdge && !state.panning &&
-           !state.crop.edges;
+    return !editor().selectionMode && editor().image && !editor().dragging && !editor().draggingText &&
+           editor().movingShape == noShape &&
+           !editor().resizeEdge && !editor().panning &&
+           !editor().crop.edges;
 }
 
 inline bool canPan() {
     if (!canZoom()) return false;
-    const RECT &viewport = state.canvas;
-    return state.view.right - state.view.left > viewport.right - viewport.left ||
-           state.view.bottom - state.view.top > viewport.bottom - viewport.top;
+    const RECT &viewport = editor().canvas;
+    return editor().view.right - editor().view.left > viewport.right - viewport.left ||
+           editor().view.bottom - editor().view.top > viewport.bottom - viewport.top;
 }
 
 inline bool isAltKey(WPARAM key) {
@@ -790,62 +818,62 @@ inline void handleRawPanModifier(const RAWKEYBOARD &keyboard) {
     if (!isAltKey(keyboard.VKey)) return;
     const unsigned key = keyboard.VKey == VK_RMENU ||
                          (keyboard.VKey == VK_MENU && (keyboard.Flags & RI_KEY_E0)) ? 2u : 1u;
-    const unsigned previous = state.rawAltKeys;
-    if (keyboard.Flags & RI_KEY_BREAK) state.rawAltKeys &= ~key;
-    else state.rawAltKeys |= key;
-    if (previous != state.rawAltKeys) InvalidateRect(state.window, nullptr, FALSE);
+    const unsigned previous = editor().rawAltKeys;
+    if (keyboard.Flags & RI_KEY_BREAK) editor().rawAltKeys &= ~key;
+    else editor().rawAltKeys |= key;
+    if (previous != editor().rawAltKeys) InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline bool handlePanModifier(UINT message, WPARAM key) {
     if (!isAltKey(key)) return false;
     switch (message) {
         case WM_SYSKEYDOWN: case WM_KEYDOWN:
-            if (!state.panAltDown) InvalidateRect(state.window, nullptr, FALSE);
-            state.panAltDown = true;
+            if (!editor().panAltDown) InvalidateRect(editor().window, nullptr, FALSE);
+            editor().panAltDown = true;
             return true;
         case WM_SYSKEYUP: case WM_KEYUP:
-            if (state.panAltDown) InvalidateRect(state.window, nullptr, FALSE);
-            state.panAltDown = false;
+            if (editor().panAltDown) InvalidateRect(editor().window, nullptr, FALSE);
+            editor().panAltDown = false;
             return true;
         default: return false;
     }
 }
 
 inline bool panModifierHeld() {
-    return state.panAltDown || state.rawAltKeys ||
+    return editor().panAltDown || editor().rawAltKeys ||
            GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_LMENU) < 0 ||
            GetAsyncKeyState(VK_RMENU) < 0 || GetKeyState(VK_MENU) < 0;
 }
 
 inline void beginCanvasPan(POINT p) {
-    state.lastPanPoint = p;
-    state.panning = true;
-    if (GetFocus() != state.window) SetFocus(state.window);
-    if (GetCapture() != state.window) SetCapture(state.window);
+    editor().lastPanPoint = p;
+    editor().panning = true;
+    if (GetFocus() != editor().window) SetFocus(editor().window);
+    if (GetCapture() != editor().window) SetCapture(editor().window);
     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-    if (state.textInput) {
-        state.textDragPreview = true;
-        ShowWindow(state.textInput, SW_HIDE);
-        InvalidateRect(state.window, &state.textBox, FALSE);
+    if (editor().textInput) {
+        editor().textDragPreview = true;
+        ShowWindow(editor().textInput, SW_HIDE);
+        InvalidateRect(editor().window, &editor().textBox, FALSE);
     }
 }
 
 inline void moveCanvasPan(POINT p) {
-    state.viewOffset.x += p.x - state.lastPanPoint.x;
-    state.viewOffset.y += p.y - state.lastPanPoint.y;
-    state.lastPanPoint = p;
-    if (layoutImageView()) InvalidateRect(state.window, &state.canvas, FALSE);
+    editor().viewOffset.x += p.x - editor().lastPanPoint.x;
+    editor().viewOffset.y += p.y - editor().lastPanPoint.y;
+    editor().lastPanPoint = p;
+    if (layoutImageView()) InvalidateRect(editor().window, &editor().canvas, FALSE);
 }
 
 inline void endCanvasPan() {
-    if (!state.panning) return;
-    state.panning = false;
-    state.preview.reset();
-    InvalidateRect(state.window, &state.canvas, FALSE);
+    if (!editor().panning) return;
+    editor().panning = false;
+    editor().preview.reset();
+    InvalidateRect(editor().window, &editor().canvas, FALSE);
 }
 
 inline bool hitsCanvasImage(POINT p) {
-    return PtInRect(&state.canvas, p) && PtInRect(&state.view, p);
+    return PtInRect(&editor().canvas, p) && PtInRect(&editor().view, p);
 }
 
 inline bool drawingTool(Tool tool) {
@@ -853,8 +881,8 @@ inline bool drawingTool(Tool tool) {
 }
 
 inline void extendBrush(POINT p) {
-    if (state.brushPath.empty() || state.brushPath.back().X != p.x || state.brushPath.back().Y != p.y)
-        state.brushPath.emplace_back(p.x, p.y);
+    if (editor().brushPath.empty() || editor().brushPath.back().X != p.x || editor().brushPath.back().Y != p.y)
+        editor().brushPath.emplace_back(p.x, p.y);
 }
 
 inline bool shapeTool(Tool tool) {
@@ -866,13 +894,13 @@ inline float annotationThickness() {
 }
 
 inline ShapeAnnotation currentShape() {
-    const POINT a = state.anchor, b = state.current;
+    const POINT a = editor().anchor, b = editor().current;
     Rect bounds(std::min(a.x, b.x), std::min(a.y, b.y), std::abs(a.x - b.x), std::abs(a.y - b.y));
-    if (state.tool == Circle) {
+    if (editor().tool == Circle) {
         const int diameter = std::min(bounds.Width, bounds.Height);
         bounds = {a.x - (b.x < a.x ? diameter : 0), a.y - (b.y < a.y ? diameter : 0), diameter, diameter};
     }
-    return {state.tool, bounds, annotationColor(), annotationThickness()};
+    return {editor().tool, bounds, annotationColor(), annotationThickness()};
 }
 
 inline void drawShape(Graphics &graphics, const ShapeAnnotation &shape) {
@@ -891,8 +919,8 @@ inline void drawShape(Graphics &graphics, const ShapeAnnotation &shape) {
 }
 
 inline void drawGesture(Graphics &g) {
-    if (state.tool == Mosaic) {
-        for (const auto &cell : state.cells) {
+    if (editor().tool == Mosaic) {
+        for (const auto &cell : editor().cells) {
             SolidBrush brush(cell.color);
             g.FillRectangle(&brush, cell.bounds);
         }
@@ -903,23 +931,23 @@ inline void drawGesture(Graphics &g) {
     Pen pen(annotationColor(), thickness);
     pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
     pen.SetLineJoin(LineJoinRound);
-    if (state.tool == Freehand) {
-        if (state.brushPath.size() > 1) {
-            g.DrawLines(&pen, state.brushPath.data(), int(state.brushPath.size()));
-        } else if (!state.brushPath.empty()) {
-            auto p = state.brushPath.front();
+    if (editor().tool == Freehand) {
+        if (editor().brushPath.size() > 1) {
+            g.DrawLines(&pen, editor().brushPath.data(), int(editor().brushPath.size()));
+        } else if (!editor().brushPath.empty()) {
+            auto p = editor().brushPath.front();
             SolidBrush dot(annotationColor());
             g.FillEllipse(&dot, p.X - thickness / 2, p.Y - thickness / 2, thickness, thickness);
         }
         return;
     }
-    const auto a = state.anchor, b = state.current;
-    switch (state.tool) {
+    const auto a = editor().anchor, b = editor().current;
+    switch (editor().tool) {
     case Line: case Arrow: {
         g.DrawLine(&pen, int(a.x), int(a.y), int(b.x), int(b.y));
         float dx = float(b.x - a.x), dy = float(b.y - a.y);
         float distance = std::hypot(dx, dy);
-        if (state.tool == Arrow && distance > 5.0f) {
+        if (editor().tool == Arrow && distance > 5.0f) {
             float length = std::min(distance * 0.45f, 7 * thickness);
             PointF back(b.x - dx * length / distance, b.y - dy * length / distance);
             float sx = dy * length * 0.46f / distance, sy = dx * length * 0.46f / distance;
@@ -939,11 +967,11 @@ inline void addMosaic(POINT from, POINT to) {
         int y = from.y + MulDiv(to.y - from.y, i, steps);
         for (int row = std::max(0, y - 6) / tile; row <= std::min(imageHeight() - 1, y + 6) / tile; ++row) {
             for (int col = std::max(0, x - 6) / tile; col <= std::min(imageWidth() - 1, x + 6) / tile; ++col) {
-                if (!state.cellIds.insert(size_t(row) * imageWidth() + col).second) continue;
+                if (!editor().cellIds.insert(size_t(row) * imageWidth() + col).second) continue;
                 Rect cell(col * tile, row * tile, std::min(tile, imageWidth() - col * tile),
                           std::min(tile, imageHeight() - row * tile));
                 BitmapData data{};
-                if (state.image->LockBits(&cell, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) continue;
+                if (editor().image->LockBits(&cell, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) continue;
                 unsigned r = 0, g = 0, b = 0;
                 for (int yy = 0; yy < cell.Height; ++yy) {
                     auto scan = static_cast<const BYTE *>(data.Scan0) + ptrdiff_t(yy) * data.Stride;
@@ -951,27 +979,31 @@ inline void addMosaic(POINT from, POINT to) {
                         b += scan[xx * 4]; g += scan[xx * 4 + 1]; r += scan[xx * 4 + 2];
                     }
                 }
-                state.image->UnlockBits(&data);
+                editor().image->UnlockBits(&data);
                 int count = cell.Width * cell.Height;
-                state.cells.push_back({cell, Color(BYTE(r / count), BYTE(g / count), BYTE(b / count))});
+                editor().cells.push_back({cell, Color(BYTE(r / count), BYTE(g / count), BYTE(b / count))});
             }
         }
     }
 }
 
 inline POINT imagePoint(POINT p) {
-    int w = state.view.right - state.view.left, h = state.view.bottom - state.view.top;
-    return {std::clamp(MulDiv(p.x - state.view.left, imageWidth(), w), 0, imageWidth() - 1),
-            std::clamp(MulDiv(p.y - state.view.top, imageHeight(), h), 0, imageHeight() - 1)};
+    if (editor().selectionMode && !IsRectEmpty(&editor().canvas)) {
+        p.x = std::clamp(p.x, editor().canvas.left, editor().canvas.right - 1);
+        p.y = std::clamp(p.y, editor().canvas.top, editor().canvas.bottom - 1);
+    }
+    int w = editor().view.right - editor().view.left, h = editor().view.bottom - editor().view.top;
+    return {std::clamp(MulDiv(p.x - editor().view.left, imageWidth(), w), 0, imageWidth() - 1),
+            std::clamp(MulDiv(p.y - editor().view.top, imageHeight(), h), 0, imageHeight() - 1)};
 }
 
 inline size_t shapeAt(POINT client) {
-    if (!state.image || !shapeTool(state.tool) || !hitsCanvasImage(client)) return noShape;
+    if (!editor().image || !shapeTool(editor().tool) || !hitsCanvasImage(client)) return noShape;
     const POINT point = imagePoint(client);
-    for (size_t i = state.shapes.size(); i > 0; --i) {
-        const auto &shape = state.shapes[i - 1];
+    for (size_t i = editor().shapes.size(); i > 0; --i) {
+        const auto &shape = editor().shapes[i - 1];
         const auto &box = shape.bounds;
-        const float tolerance = std::max(shape.thickness / 2, 3.f / float(state.viewScale));
+        const float tolerance = std::max(shape.thickness / 2, 3.f / float(editor().viewScale));
         RectF hit(float(box.X), float(box.Y), float(box.Width), float(box.Height));
         hit.Inflate(tolerance, tolerance);
         if (!hit.Contains(float(point.x), float(point.y))) continue;
@@ -985,17 +1017,17 @@ inline size_t shapeAt(POINT client) {
 
 inline void moveShape(POINT client) {
     const POINT point = imagePoint(client);
-    const POINT delta{point.x - state.shapeGrab.x, point.y - state.shapeGrab.y};
-    if (delta.x == state.shapeDelta.x && delta.y == state.shapeDelta.y) return;
-    state.shapeDelta = delta;
-    InvalidateRect(state.window, &state.canvas, FALSE);
+    const POINT delta{point.x - editor().shapeGrab.x, point.y - editor().shapeGrab.y};
+    if (delta.x == editor().shapeDelta.x && delta.y == editor().shapeDelta.y) return;
+    editor().shapeDelta = delta;
+    InvalidateRect(editor().window, &editor().canvas, FALSE);
 }
 
 inline size_t textAnnotationAt(POINT client) {
-    if (state.tool != Text || !hitsCanvasImage(client)) return noTextAnnotation;
+    if (editor().tool != Text || !hitsCanvasImage(client)) return noTextAnnotation;
     const POINT p = imagePoint(client);
-    for (size_t i = state.annotations.size(); i > 0; --i) {
-        const auto &text = state.annotations[i - 1];
+    for (size_t i = editor().annotations.size(); i > 0; --i) {
+        const auto &text = editor().annotations[i - 1];
         RectF bounds = text.bounds;
         bounds.Offset(float(text.position.x), float(text.position.y));
         bounds.Inflate(3, 3);
@@ -1005,65 +1037,65 @@ inline size_t textAnnotationAt(POINT client) {
 }
 
 inline void beginTextDrag(POINT cursor, POINT position) {
-    const RECT &view = state.view;
-    state.textAnchor = position;
-    state.textPress = cursor;
-    state.textDragMoved = false;
-    state.textDragOffset = {cursor.x - view.left - MulDiv(position.x, view.right - view.left, imageWidth()),
+    const RECT &view = editor().view;
+    editor().textAnchor = position;
+    editor().textPress = cursor;
+    editor().textDragMoved = false;
+    editor().textDragOffset = {cursor.x - view.left - MulDiv(position.x, view.right - view.left, imageWidth()),
                             cursor.y - view.top - MulDiv(position.y, view.bottom - view.top, imageHeight())};
-    state.draggingText = true;
-    SetCapture(state.window);
+    editor().draggingText = true;
+    SetCapture(editor().window);
 }
 
 inline void invalidateEdit() {
-    state.preview.reset();
-    state.dirty = state.revision != state.savedRevision;
-    InvalidateRect(state.window, nullptr, FALSE);
+    editor().preview.reset();
+    editor().dirty = editor().revision != editor().savedRevision;
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline void trimHistory() {
     constexpr size_t historyBudget = 128 * 1024 * 1024;
-    while (state.historyBytes > historyBudget && state.undo.size() > 1) {
-        state.historyBytes -= state.undo.front().pixelBytes();
-        state.undo.pop_front();
+    while (editor().historyBytes > historyBudget && editor().undo.size() > 1) {
+        editor().historyBytes -= editor().undo.front().pixelBytes();
+        editor().undo.pop_front();
     }
 }
 
 inline bool saveEditPatch(EditPatch patch) {
-    patch.before = state.revision;
-    patch.after = state.nextRevision + 1;
+    patch.before = editor().revision;
+    patch.after = editor().nextRevision + 1;
     try {
-        state.undo.push_back(std::move(patch));
+        editor().undo.push_back(std::move(patch));
     } catch (...) {
         return false;
     }
-    for (const auto &undone : state.redo) state.historyBytes -= undone.pixelBytes();
-    state.redo.clear();
-    state.historyBytes += state.undo.back().pixelBytes();
+    for (const auto &undone : editor().redo) editor().historyBytes -= undone.pixelBytes();
+    editor().redo.clear();
+    editor().historyBytes += editor().undo.back().pixelBytes();
     trimHistory();
-    state.revision = ++state.nextRevision;
+    editor().revision = ++editor().nextRevision;
     return true;
 }
 
 inline void addShape(ShapeAnnotation shape) {
     if (shape.bounds.IsEmptyArea()) return;
     EditPatch patch;
-    patch.shapeIndex = state.shapes.size();
+    patch.shapeIndex = editor().shapes.size();
     try {
-        state.shapes.push_back(shape);
+        editor().shapes.push_back(shape);
     } catch (...) {
         return;
     }
-    if (!saveEditPatch(std::move(patch))) state.shapes.pop_back();
+    if (!saveEditPatch(std::move(patch))) editor().shapes.pop_back();
 }
 
 inline void finishShapeMove() {
-    if (!state.shapeDelta.x && !state.shapeDelta.y) return;
+    if (!editor().shapeDelta.x && !editor().shapeDelta.y) return;
     EditPatch patch;
-    patch.shapeIndex = state.movingShape;
-    patch.shape = state.shapes[patch.shapeIndex];
+    patch.shapeIndex = editor().movingShape;
+    patch.shape = editor().shapes[patch.shapeIndex];
     if (saveEditPatch(std::move(patch)))
-        state.shapes[state.movingShape].bounds.Offset(state.shapeDelta.x, state.shapeDelta.y);
+        editor().shapes[editor().movingShape].bounds.Offset(editor().shapeDelta.x, editor().shapeDelta.y);
 }
 
 inline std::unique_ptr<Bitmap> cloneCanvasImage(Bitmap &source) {
@@ -1077,9 +1109,9 @@ inline bool recordEdit(Rect requested, size_t textIndex = noTextAnnotation) {
     patch.textIndex = textIndex;
     if (textIndex == noTextAnnotation) {
         if (!Rect::Intersect(region, requested, Rect(0, 0, imageWidth(), imageHeight()))) return false;
-        if (!state.originalImage) state.originalImage = cloneCanvasImage(*state.image);
-        if (!state.originalImage) return false;
-        patch.rasterEdited = state.rasterEdited;
+        if (!editor().originalImage) editor().originalImage = cloneCanvasImage(*editor().image);
+        if (!editor().originalImage) return false;
+        patch.rasterEdited = editor().rasterEdited;
         patch.region = region;
         try {
             patch.pixels.resize(size_t(region.Width) * region.Height);
@@ -1087,24 +1119,24 @@ inline bool recordEdit(Rect requested, size_t textIndex = noTextAnnotation) {
             return false;
         }
         BitmapData data{};
-        if (state.image->LockBits(&region, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) return false;
+        if (editor().image->LockBits(&region, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) return false;
         for (int y = 0; y < region.Height; ++y) {
             auto row = static_cast<const BYTE *>(data.Scan0) + ptrdiff_t(y) * data.Stride;
             memcpy(patch.pixels.data() + size_t(y) * region.Width, row, size_t(region.Width) * sizeof(DWORD));
         }
-        state.image->UnlockBits(&data);
-    } else if (textIndex < state.annotations.size()) {
-        patch.text = state.annotations[textIndex];
+        editor().image->UnlockBits(&data);
+    } else if (textIndex < editor().annotations.size()) {
+        patch.text = editor().annotations[textIndex];
     }
     if (!saveEditPatch(std::move(patch))) return false;
-    if (textIndex == noTextAnnotation) state.rasterEdited = true;
+    if (textIndex == noTextAnnotation) editor().rasterEdited = true;
     return true;
 }
 
 inline void stepHistory(bool redo) {
-    auto &from = redo ? state.redo : state.undo;
-    auto &to = redo ? state.undo : state.redo;
-    if (!state.image || state.crop.active || state.dragging || state.draggingText || state.movingShape != noShape ||
+    auto &from = redo ? editor().redo : editor().undo;
+    auto &to = redo ? editor().undo : editor().redo;
+    if (!editor().image || editor().crop.active || editor().dragging || editor().draggingText || editor().movingShape != noShape ||
         from.empty()) return;
     try {
         to.emplace_back();
@@ -1114,40 +1146,40 @@ inline void stepHistory(bool redo) {
     auto &patch = from.back();
     if (patch.geometry || patch.clearsCanvas) {
         const size_t before = patch.pixelBytes();
-        if (patch.image) state.image.swap(patch.image);
-        state.annotations.swap(patch.annotations);
-        state.shapes.swap(patch.shapes);
-        std::swap(state.rasterEdited, patch.rasterEdited);
+        if (patch.image) editor().image.swap(patch.image);
+        editor().annotations.swap(patch.annotations);
+        editor().shapes.swap(patch.shapes);
+        std::swap(editor().rasterEdited, patch.rasterEdited);
         if (patch.geometry) {
-            state.originalImage.swap(patch.original);
-            state.zoom = 0;
-            state.viewOffset = {};
+            editor().originalImage.swap(patch.original);
+            editor().zoom = 0;
+            editor().viewOffset = {};
             layout();
         }
-        state.historyBytes = state.historyBytes - before + patch.pixelBytes();
+        editor().historyBytes = editor().historyBytes - before + patch.pixelBytes();
     } else if (patch.shapeIndex != noShape) {
         if (patch.shape.tool == ToolCount) {
-            patch.shape = state.shapes.back();
-            state.shapes.pop_back();
-        } else if (patch.shapeIndex == state.shapes.size()) {
-            state.shapes.push_back(patch.shape);
+            patch.shape = editor().shapes.back();
+            editor().shapes.pop_back();
+        } else if (patch.shapeIndex == editor().shapes.size()) {
+            editor().shapes.push_back(patch.shape);
             patch.shape = {};
         } else {
-            std::swap(patch.shape, state.shapes[patch.shapeIndex]);
+            std::swap(patch.shape, editor().shapes[patch.shapeIndex]);
         }
     } else if (patch.textIndex != noTextAnnotation) {
         if (!patch.text.glyphs) {
-            patch.text = std::move(state.annotations.back());
-            state.annotations.pop_back();
-        } else if (patch.textIndex == state.annotations.size()) {
+            patch.text = std::move(editor().annotations.back());
+            editor().annotations.pop_back();
+        } else if (patch.textIndex == editor().annotations.size()) {
             // Undo removes the last annotation and keeps capacity for redo.
-            state.annotations.push_back(std::move(patch.text));
+            editor().annotations.push_back(std::move(patch.text));
         } else {
-            std::swap(patch.text, state.annotations[patch.textIndex]);
+            std::swap(patch.text, editor().annotations[patch.textIndex]);
         }
     } else {
         BitmapData data{};
-        if (state.image->LockBits(&patch.region, ImageLockModeRead | ImageLockModeWrite,
+        if (editor().image->LockBits(&patch.region, ImageLockModeRead | ImageLockModeWrite,
                                   PixelFormat32bppARGB, &data) != Ok) {
             to.pop_back();
             return;
@@ -1157,10 +1189,10 @@ inline void stepHistory(bool redo) {
             std::swap_ranges(row, row + patch.region.Width,
                              patch.pixels.data() + size_t(y) * patch.region.Width);
         }
-        state.image->UnlockBits(&data);
-        std::swap(state.rasterEdited, patch.rasterEdited);
+        editor().image->UnlockBits(&data);
+        std::swap(editor().rasterEdited, patch.rasterEdited);
     }
-    state.revision = redo ? patch.after : patch.before;
+    editor().revision = redo ? patch.after : patch.before;
     to.back() = std::move(patch);
     from.pop_back();
     invalidateEdit();
@@ -1169,24 +1201,24 @@ inline void stepHistory(bool redo) {
 constexpr int highlightThickness = 20;
 
 inline Rect gestureBounds() {
-    if (state.tool == Mosaic) {
+    if (editor().tool == Mosaic) {
         Rect area;
-        for (const auto &cell : state.cells) {
+        for (const auto &cell : editor().cells) {
             if (area.IsEmptyArea()) area = cell.bounds;
             else Rect::Union(area, area, cell.bounds);
         }
         return area;
     }
-    POINT a = state.anchor, b = state.current;
-    if (state.tool == Highlighter) {
+    POINT a = editor().anchor, b = editor().current;
+    if (editor().tool == Highlighter) {
         return {int(std::min(a.x, b.x)), int(a.y) - highlightThickness / 2 - 1,
                 int(std::abs(a.x - b.x)), highlightThickness + 2};
     }
     int left = std::min(a.x, b.x), top = std::min(a.y, b.y);
     int right = std::max(a.x, b.x), bottom = std::max(a.y, b.y);
-    if (state.tool == Freehand) {
-        if (state.brushPath.empty()) return {};
-        for (const auto &point : state.brushPath) {
+    if (editor().tool == Freehand) {
+        if (editor().brushPath.empty()) return {};
+        for (const auto &point : editor().brushPath) {
             left = std::min(left, point.X); right = std::max(right, point.X);
             top = std::min(top, point.Y); bottom = std::max(bottom, point.Y);
         }
@@ -1200,8 +1232,8 @@ inline Rect gestureBounds() {
 }
 
 inline bool renderHighlight(Bitmap &target, const Rect &bounds) {
-    const LONG left = std::min(state.anchor.x, state.current.x);
-    const LONG right = std::max(state.anchor.x, state.current.x);
+    const LONG left = std::min(editor().anchor.x, editor().current.x);
+    const LONG right = std::max(editor().anchor.x, editor().current.x);
     Bitmap mask(bounds.Width, bounds.Height, PixelFormat32bppARGB);
     if (mask.GetLastStatus() != Ok) return false;
     {
@@ -1212,14 +1244,14 @@ inline bool renderHighlight(Bitmap &target, const Rect &bounds) {
         coverage.TranslateTransform(-float(bounds.X), -float(bounds.Y));
         if (left < right) {
             SolidBrush strokeFill(Color(255, 253, 252, 252));
-            ui_button::fillCapsule(coverage, strokeFill, float(left), state.anchor.y - highlightThickness / 2.f,
+            ui_button::fillCapsule(coverage, strokeFill, float(left), editor().anchor.y - highlightThickness / 2.f,
                                    float(right - left), highlightThickness, 4);
         }
     }
     BitmapData source{}, destination{}, coverage{};
     const Rect maskBounds(0, 0, bounds.Width, bounds.Height);
     if (mask.LockBits(&maskBounds, ImageLockModeRead, PixelFormat32bppARGB, &coverage) != Ok) return false;
-    if (state.image->LockBits(&bounds, ImageLockModeRead, PixelFormat32bppARGB, &source) != Ok) {
+    if (editor().image->LockBits(&bounds, ImageLockModeRead, PixelFormat32bppARGB, &source) != Ok) {
         mask.UnlockBits(&coverage);
         return false;
     }
@@ -1247,59 +1279,59 @@ inline bool renderHighlight(Bitmap &target, const Rect &bounds) {
         }
         target.UnlockBits(&destination);
     }
-    state.image->UnlockBits(&source);
+    editor().image->UnlockBits(&source);
     mask.UnlockBits(&coverage);
     return writable;
 }
 
 inline bool updateGestureRaster() {
     const Rect imageArea(0, 0, imageWidth(), imageHeight());
-    const size_t samples = state.brushPath.size() + state.cells.size();
-    if (state.tool == Highlighter && state.anchor.x == state.current.x && !state.gestureRaster) return false;
-    if (state.gestureRaster && state.gestureRasterSamples == samples &&
-        state.gestureRasterEnd.x == state.current.x && state.gestureRasterEnd.y == state.current.y)
+    const size_t samples = editor().brushPath.size() + editor().cells.size();
+    if (editor().tool == Highlighter && editor().anchor.x == editor().current.x && !editor().gestureRaster) return false;
+    if (editor().gestureRaster && editor().gestureRasterSamples == samples &&
+        editor().gestureRasterEnd.x == editor().current.x && editor().gestureRasterEnd.y == editor().current.y)
         return true;
-    if (!state.gestureRaster) {
-        state.gestureRaster.reset(state.image->Clone(imageArea, PixelFormat32bppARGB));
-        if (!state.gestureRaster || state.gestureRaster->GetLastStatus() != Ok) {
-            state.gestureRaster.reset();
+    if (!editor().gestureRaster) {
+        editor().gestureRaster.reset(editor().image->Clone(imageArea, PixelFormat32bppARGB));
+        if (!editor().gestureRaster || editor().gestureRaster->GetLastStatus() != Ok) {
+            editor().gestureRaster.reset();
             return false;
         }
     }
     Rect bounds;
     Rect::Intersect(bounds, gestureBounds(), imageArea);
-    if (state.tool == Highlighter) {
-        Rect repaint = bounds.IsEmptyArea() ? state.gestureRasterBounds : bounds;
-        if (!bounds.IsEmptyArea() && !state.gestureRasterBounds.IsEmptyArea())
-            Rect::Union(repaint, bounds, state.gestureRasterBounds);
-        if (!repaint.IsEmptyArea() && !renderHighlight(*state.gestureRaster, repaint)) return false;
+    if (editor().tool == Highlighter) {
+        Rect repaint = bounds.IsEmptyArea() ? editor().gestureRasterBounds : bounds;
+        if (!bounds.IsEmptyArea() && !editor().gestureRasterBounds.IsEmptyArea())
+            Rect::Union(repaint, bounds, editor().gestureRasterBounds);
+        if (!repaint.IsEmptyArea() && !renderHighlight(*editor().gestureRaster, repaint)) return false;
     } else {
         // Redraw from the original pixels so anti-aliased edges do not accumulate.
-        Graphics raster(state.gestureRaster.get());
-        const Rect &previous = state.gestureRasterBounds;
+        Graphics raster(editor().gestureRaster.get());
+        const Rect &previous = editor().gestureRasterBounds;
         if (!previous.IsEmptyArea()) {
             const auto saved = raster.Save();
             raster.SetCompositingMode(CompositingModeSourceCopy);
             raster.SetInterpolationMode(InterpolationModeNearestNeighbor);
             raster.SetPixelOffsetMode(PixelOffsetModeHalf);
-            raster.DrawImage(state.image.get(), previous, previous.X, previous.Y,
+            raster.DrawImage(editor().image.get(), previous, previous.X, previous.Y,
                              previous.Width, previous.Height, UnitPixel);
             raster.Restore(saved);
         }
         drawGesture(raster);
     }
-    state.gestureRasterBounds = bounds;
-    state.gestureRasterSamples = samples;
-    state.gestureRasterEnd = state.current;
-    state.preview.reset();
+    editor().gestureRasterBounds = bounds;
+    editor().gestureRasterSamples = samples;
+    editor().gestureRasterEnd = editor().current;
+    editor().preview.reset();
     return true;
 }
 
 inline void clearGestureRaster() {
-    if (!state.gestureRaster) return;
-    state.gestureRaster.reset();
-    state.gestureRasterBounds = {};
-    state.preview.reset();
+    if (!editor().gestureRaster) return;
+    editor().gestureRaster.reset();
+    editor().gestureRasterBounds = {};
+    editor().preview.reset();
 }
 
 inline std::unique_ptr<Bitmap> rasterize(Bitmap &input) {
@@ -1315,10 +1347,10 @@ inline std::unique_ptr<Bitmap> rasterize(Bitmap &input) {
 
 inline void paintAnnotations(Graphics &graphics, bool preview = false) {
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-    for (size_t i = 0; i < state.annotations.size(); ++i) {
-        if (preview && state.editingText == i) continue;
-        const auto &text = state.annotations[i];
-        const POINT position = preview && state.movingText == i ? state.textAnchor : text.position;
+    for (size_t i = 0; i < editor().annotations.size(); ++i) {
+        if (preview && editor().editingText == i) continue;
+        const auto &text = editor().annotations[i];
+        const POINT position = preview && editor().movingText == i ? editor().textAnchor : text.position;
         auto saved = graphics.Save();
         graphics.TranslateTransform(float(position.x), float(position.y));
         SolidBrush ink(text.ink);
@@ -1338,19 +1370,19 @@ inline ShapeAnnotation orientedShape(ShapeAnnotation shape, int turns) {
 }
 
 inline void paintShapes(Graphics &graphics, bool preview = false) {
-    for (size_t i = 0; i < state.shapes.size(); ++i) {
-        auto shape = state.shapes[i];
+    for (size_t i = 0; i < editor().shapes.size(); ++i) {
+        auto shape = editor().shapes[i];
         if (preview) {
-            if (i == state.movingShape) shape.bounds.Offset(state.shapeDelta.x, state.shapeDelta.y);
-            if (state.crop.turns) shape = orientedShape(shape, state.crop.turns);
+            if (i == editor().movingShape) shape.bounds.Offset(editor().shapeDelta.x, editor().shapeDelta.y);
+            if (editor().crop.turns) shape = orientedShape(shape, editor().crop.turns);
         }
         drawShape(graphics, shape);
     }
-    if (preview && state.dragging && shapeTool(state.tool)) drawShape(graphics, currentShape());
+    if (preview && editor().dragging && shapeTool(editor().tool)) drawShape(graphics, currentShape());
 }
 
 inline std::unique_ptr<Bitmap> flattenAnnotations(bool includeShapes = true) {
-    auto result = cloneCanvasImage(*state.image);
+    auto result = cloneCanvasImage(*editor().image);
     if (!result) return {};
     Graphics graphics(result.get());
     if (includeShapes) paintShapes(graphics);
@@ -1393,43 +1425,43 @@ inline HGLOBAL bitmapToDib(Bitmap &image, bool whiteBackground = false) {
 }
 
 inline HGLOBAL exportImage(bool whiteBackground = false) {
-    if (!state.image) return nullptr;
-    const bool layered = !state.annotations.empty() || !state.shapes.empty();
+    if (!editor().image) return nullptr;
+    const bool layered = !editor().annotations.empty() || !editor().shapes.empty();
     auto flattened = layered ? flattenAnnotations() : nullptr;
     if (layered && !flattened) return nullptr;
-    return bitmapToDib(flattened ? *flattened : *state.image, whiteBackground);
+    return bitmapToDib(flattened ? *flattened : *editor().image, whiteBackground);
 }
 
 inline void finishTextInput(bool commit);
 
 inline bool allowReplace() {
     finishTextInput(true);
-    return !state.dirty || MessageBoxW(state.window, app_language::tr(L"This image has unsaved changes. Continue?"),
+    return !editor().dirty || MessageBoxW(editor().window, app_language::tr(L"This image has unsaved changes. Continue?"),
                                        app_language::tr(L"VeilShot Workbench"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK;
 }
 
 inline void hidePanel() {
-    if (state.cancel.h) SetEvent(state.cancel.h);
-    state.panelVisible = state.panelCloseHot = false;
-    ShowWindow(state.output, SW_HIDE);
-    ShowWindow(state.outputCopy, SW_HIDE);
+    if (editor().cancel.h) SetEvent(editor().cancel.h);
+    editor().panelVisible = editor().panelCloseHot = false;
+    ShowWindow(editor().output, SW_HIDE);
+    ShowWindow(editor().outputCopy, SW_HIDE);
     layout();
-    InvalidateRect(state.window, nullptr, FALSE);
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline void startSettingsSlide(int from) {
-    state.settingsSlideFrom = from;
-    state.settingsSlideStart = SetTimer(state.window, settingsSlideTimer, USER_TIMER_MINIMUM, nullptr) ?
+    editor().settingsSlideFrom = from;
+    editor().settingsSlideStart = SetTimer(editor().window, settingsSlideTimer, USER_TIMER_MINIMUM, nullptr) ?
                                GetTickCount64() : 0;
 }
 
 inline void presentSettings() {
-    const int section = state.activeSettings;
-    state.visibleSettings = section;
-    state.settingsPosition = {};
-    HWND pane = state.settingsPanels[section];
+    const int section = editor().activeSettings;
+    editor().visibleSettings = section;
+    editor().settingsPosition = {};
+    HWND pane = editor().settingsPanels[section];
     EnableWindow(pane, TRUE);
-    startSettingsSlide(state.settingsContentWidth[section] + footerInset);
+    startSettingsSlide(editor().settingsContentWidth[section] + footerInset);
     layout();
     ShowWindow(pane, SW_SHOWNA);
     if (HWND first = GetNextDlgTabItem(pane, nullptr, FALSE)) SetFocus(first);
@@ -1437,55 +1469,55 @@ inline void presentSettings() {
 }
 
 inline void showSettings(int section) {
-    if (section == state.activeSettings || (section >= 0 && !state.settingsPanels[section])) return;
-    state.activeSettings = section;
-    if (section >= 0 && state.panelVisible) hidePanel();
-    if (state.visibleSettings < 0) {
+    if (section == editor().activeSettings || (section >= 0 && !editor().settingsPanels[section])) return;
+    editor().activeSettings = section;
+    if (section >= 0 && editor().panelVisible) hidePanel();
+    if (editor().visibleSettings < 0) {
         if (section >= 0) presentSettings();
     } else {
-        HWND pane = state.settingsPanels[state.visibleSettings];
-        const bool exiting = state.visibleSettings != section;
+        HWND pane = editor().settingsPanels[editor().visibleSettings];
+        const bool exiting = editor().visibleSettings != section;
         EnableWindow(pane, !exiting);
-        if (exiting && GetActiveWindow() == state.window) SetFocus(state.window);
+        if (exiting && GetActiveWindow() == editor().window) SetFocus(editor().window);
         if (!exiting)
             if (HWND first = GetNextDlgTabItem(pane, nullptr, FALSE)) SetFocus(first);
-        startSettingsSlide(int(state.settingsPosition.left - state.settingsCard.left));
+        startSettingsSlide(int(editor().settingsPosition.left - editor().settingsCard.left));
         positionSettings(GetTickCount64());
     }
-    InvalidateRect(state.window, nullptr, FALSE);
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline void replace(std::unique_ptr<Bitmap> image) {
     finishTextInput(false);
-    if ((state.dragging || state.draggingText || state.panning || state.crop.edges || state.movingShape != noShape) &&
-        GetCapture() == state.window)
+    if ((editor().dragging || editor().draggingText || editor().panning || editor().crop.edges || editor().movingShape != noShape) &&
+        GetCapture() == editor().window)
         ReleaseCapture();
-    state.crop = {};
-    state.dragging = false;
+    editor().crop = {};
+    editor().dragging = false;
     clearGestureRaster();
-    state.preview.reset();
-    state.image = std::move(image);
-    state.originalImage.reset();
-    state.rasterEdited = false;
-    state.zoom = 0;
-    state.viewOffset = {};
-    state.zoomWheelDelta = 0;
-    state.zoomHot = state.zoomPressed = false;
-    state.annotations.clear();
-    state.shapes.clear();
-    state.movingShape = noShape;
-    state.undo.clear();
-    state.redo.clear();
-    state.historyBytes = 0;
-    state.revision = state.savedRevision = state.nextRevision = 0;
-    state.dirty = false;
+    editor().preview.reset();
+    editor().image = std::move(image);
+    editor().originalImage.reset();
+    editor().rasterEdited = false;
+    editor().zoom = 0;
+    editor().viewOffset = {};
+    editor().zoomWheelDelta = 0;
+    editor().zoomHot = editor().zoomPressed = false;
+    editor().annotations.clear();
+    editor().shapes.clear();
+    editor().movingShape = noShape;
+    editor().undo.clear();
+    editor().redo.clear();
+    editor().historyBytes = 0;
+    editor().revision = editor().savedRevision = editor().nextRevision = 0;
+    editor().dirty = false;
     hidePanel();
 }
 
 inline void show() {
-    if (IsIconic(state.window)) ShowWindow(state.window, SW_RESTORE);
-    else ShowWindow(state.window, SW_SHOW);
-    SetForegroundWindow(state.window);
+    if (IsIconic(editor().window)) ShowWindow(editor().window, SW_RESTORE);
+    else ShowWindow(editor().window, SW_SHOW);
+    SetForegroundWindow(editor().window);
 }
 
 inline bool openDib(HGLOBAL dib, bool confirm = true) {
@@ -1510,7 +1542,7 @@ inline bool openDib(HGLOBAL dib, bool confirm = true) {
 inline void importImage() {
     wchar_t path[MAX_PATH]{};
     OPENFILENAMEW dialog{sizeof(dialog)};
-    dialog.hwndOwner = state.window;
+    dialog.hwndOwner = editor().window;
     dialog.lpstrFilter = (app_language::isChinese() ? L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0所有文件\0*.*\0" : L"Image files\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0All files\0*.*\0");
     dialog.lpstrFile = path;
     dialog.nMaxFile = ARRAYSIZE(path);
@@ -1519,18 +1551,18 @@ inline void importImage() {
     Bitmap file(path, FALSE);
     auto image = rasterize(file);
     if (!image) {
-        toast::show(state.window, app_language::tr(L"Could not open this image, or its dimensions are unsupported."), toast::Kind::Error);
+        toast::show(editor().window, app_language::tr(L"Could not open this image, or its dimensions are unsupported."), toast::Kind::Error);
         return;
     }
     if (!allowReplace()) return;
-    state.hooks.newDocument();
+    editor().hooks.newDocument();
     replace(std::move(image));
 }
 
 inline void save() {
     wchar_t path[MAX_PATH] = L"VeilShot.png";
     OPENFILENAMEW dialog{sizeof(dialog)};
-    dialog.hwndOwner = state.window;
+    dialog.hwndOwner = editor().window;
     dialog.lpstrFilter = (app_language::isChinese() ? L"PNG 图像\0*.png\0" : L"PNG image\0*.png\0");
     dialog.lpstrFile = path;
     dialog.lpstrInitialDir = save_location::initialDirectory();
@@ -1540,11 +1572,11 @@ inline void save() {
     if (!GetSaveFileNameW(&dialog)) return;
     HGLOBAL image = exportImage();
     if (image && savePng(image, path)) {
-        state.savedRevision = state.revision;
-        state.dirty = false;
-        toast::show(state.window, app_language::tr(L"Image saved."), toast::Kind::Success);
+        editor().savedRevision = editor().revision;
+        editor().dirty = false;
+        toast::show(editor().window, app_language::tr(L"Image saved."), toast::Kind::Success);
     }
-    else toast::show(state.window, app_language::tr(L"Could not save the image."), toast::Kind::Error);
+    else toast::show(editor().window, app_language::tr(L"Could not save the image."), toast::Kind::Error);
     if (image) GlobalFree(image);
 }
 
@@ -1553,7 +1585,7 @@ inline void applyText(POINT p, const std::wstring &text, Color ink, size_t index
     if (text.empty()) return;
     FontFamily family(annotationFontFamily);
     if (index != noTextAnnotation) {
-        const auto &existing = state.annotations[index];
+        const auto &existing = editor().annotations[index];
         if (*existing.content == text && existing.ink.GetValue() == ink.GetValue() &&
             existing.position.x == p.x && existing.position.y == p.y) return;
     }
@@ -1569,19 +1601,19 @@ inline void applyText(POINT p, const std::wstring &text, Color ink, size_t index
         annotation.content = std::make_shared<const std::wstring>(text);
         annotation.position = p;
         annotation.ink = ink;
-        if (index == noTextAnnotation) state.annotations.push_back(std::move(annotation));
+        if (index == noTextAnnotation) editor().annotations.push_back(std::move(annotation));
     } catch (...) {
         return;
     }
     if (index == noTextAnnotation) {
-        if (!recordEdit({}, state.annotations.size() - 1)) {
-            state.annotations.pop_back();
+        if (!recordEdit({}, editor().annotations.size() - 1)) {
+            editor().annotations.pop_back();
             return;
         }
-        state.undo.back().text = {};
+        editor().undo.back().text = {};
     } else {
         if (!recordEdit({}, index)) return;
-        state.annotations[index] = std::move(annotation);
+        editor().annotations[index] = std::move(annotation);
     }
     invalidateEdit();
 }
@@ -1591,13 +1623,13 @@ inline void applyText(POINT p, const std::wstring &text) {
 }
 
 inline std::shared_ptr<GraphicsPath> draftTextGlyphs(HWND input, std::wstring_view text) {
-    if (text.empty() || !state.textFont || IsRectEmpty(&state.view)) return {};
+    if (text.empty() || !editor().textFont || IsRectEmpty(&editor().view)) return {};
     RECT format{};
     SendMessageW(input, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&format));
     TEXTMETRICW metrics{};
     HDC dc = GetDC(input);
     if (!dc) return {};
-    auto previous = SelectObject(dc, state.textFont);
+    auto previous = SelectObject(dc, editor().textFont);
     const bool measured = GetTextMetricsW(dc, &metrics) != FALSE;
     if (previous) SelectObject(dc, previous);
     ReleaseDC(input, dc);
@@ -1606,7 +1638,7 @@ inline std::shared_ptr<GraphicsPath> draftTextGlyphs(HWND input, std::wstring_vi
     FontFamily family(annotationFontFamily);
     const UINT16 em = family.GetEmHeight(annotationFontStyle);
     if (!em) return {};
-    const float fontSize = float(-state.textFontHeight);
+    const float fontSize = float(-editor().textFontHeight);
     const float fontAscent = fontSize * family.GetCellAscent(annotationFontStyle) / em;
     const int lineCount = int(SendMessageW(input, EM_GETLINECOUNT, 0, 0));
     auto glyphs = std::make_shared<GraphicsPath>();
@@ -1622,17 +1654,17 @@ inline std::shared_ptr<GraphicsPath> draftTextGlyphs(HWND input, std::wstring_vi
                               PointF(float(format.left), top), StringFormat::GenericTypographic()) != Ok)
             return {};
     }
-    const float sx = float(imageWidth()) / (state.view.right - state.view.left);
-    const float sy = float(imageHeight()) / (state.view.bottom - state.view.top);
-    const float x = (state.textBox.left + textBoxInset - state.view.left) * sx - state.textAnchor.x;
-    const float y = (state.textBox.top + textBoxVerticalInset - state.view.top) * sy - state.textAnchor.y;
+    const float sx = float(imageWidth()) / (editor().view.right - editor().view.left);
+    const float sy = float(imageHeight()) / (editor().view.bottom - editor().view.top);
+    const float x = (editor().textBox.left + textBoxInset - editor().view.left) * sx - editor().textAnchor.x;
+    const float y = (editor().textBox.top + textBoxVerticalInset - editor().view.top) * sy - editor().textAnchor.y;
     Matrix transform(sx, 0, 0, sy, x, y);
     if (glyphs->Transform(&transform) != Ok) return {};
     return glyphs;
 }
 
 inline void finishTextInput(bool commit) {
-    HWND input = state.textInput;
+    HWND input = editor().textInput;
     if (!input) return;
     wchar_t text[1001]{};
     std::shared_ptr<GraphicsPath> glyphs;
@@ -1644,39 +1676,39 @@ inline void finishTextInput(bool commit) {
             // Keep the existing text conversion available if outline allocation fails.
         }
     }
-    state.textInput = nullptr;
-    state.draggingText = false;
-    state.textDragPreview = false;
-    if (GetCapture() == state.window) ReleaseCapture();
+    editor().textInput = nullptr;
+    editor().draggingText = false;
+    editor().textDragPreview = false;
+    if (GetCapture() == editor().window) ReleaseCapture();
     DestroyWindow(input);
-    if (state.textFont) DeleteObject(state.textFont);
-    state.textFont = nullptr;
-    state.textFontHeight = 0;
+    if (editor().textFont) DeleteObject(editor().textFont);
+    editor().textFont = nullptr;
+    editor().textFontHeight = 0;
     resetTextBackdrop();
-    InvalidateRect(state.window, &state.textBox, FALSE);
-    InvalidateRect(state.window, &state.buttons[Clear], FALSE);
-    state.textBox = {};
-    size_t editing = state.editingText;
-    state.editingText = noTextAnnotation;
-    if (editing != noTextAnnotation) InvalidateRect(state.window, &state.view, FALSE);
-    if (commit && state.image) applyText(state.textAnchor, text, state.draftInk, editing, std::move(glyphs));
+    InvalidateRect(editor().window, &editor().textBox, FALSE);
+    InvalidateRect(editor().window, &editor().buttons[Clear], FALSE);
+    editor().textBox = {};
+    size_t editing = editor().editingText;
+    editor().editingText = noTextAnnotation;
+    if (editing != noTextAnnotation) InvalidateRect(editor().window, &editor().view, FALSE);
+    if (commit && editor().image) applyText(editor().textAnchor, text, editor().draftInk, editing, std::move(glyphs));
 }
 
 inline void clearCanvasEdits() {
-    if (state.rasterEdited || !state.annotations.empty() || !state.shapes.empty()) {
+    if (editor().rasterEdited || !editor().annotations.empty() || !editor().shapes.empty()) {
         EditPatch patch;
         patch.clearsCanvas = true;
-        patch.rasterEdited = state.rasterEdited;
-        if (state.rasterEdited) {
-            patch.image = cloneCanvasImage(*state.originalImage);
+        patch.rasterEdited = editor().rasterEdited;
+        if (editor().rasterEdited) {
+            patch.image = cloneCanvasImage(*editor().originalImage);
             if (!patch.image) return;
         }
         if (!saveEditPatch(std::move(patch))) return;
-        auto &saved = state.undo.back();
-        if (saved.image) state.image.swap(saved.image);
-        state.annotations.swap(saved.annotations);
-        state.shapes.swap(saved.shapes);
-        state.rasterEdited = false;
+        auto &saved = editor().undo.back();
+        if (saved.image) editor().image.swap(saved.image);
+        editor().annotations.swap(saved.annotations);
+        editor().shapes.swap(saved.shapes);
+        editor().rasterEdited = false;
     }
     finishTextInput(false);
     invalidateEdit();
@@ -1686,11 +1718,12 @@ inline HBRUSH textBackdropBrush(HDC dc);
 
 inline LRESULT CALLBACK textInputProcedure(HWND wnd, UINT msg, WPARAM key, LPARAM value,
                                             UINT_PTR, DWORD_PTR) {
-    if (state.activeSettings >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)) {
+    EditorScope scope(GetParent(wnd));
+    if (editor().activeSettings >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)) {
         showSettings(-1);
         return 0;
     }
-    if (msg == WM_ERASEBKGND && wnd == state.textInput) {
+    if (msg == WM_ERASEBKGND && wnd == editor().textInput) {
         HDC dc = reinterpret_cast<HDC>(key);
         if (HBRUSH backdrop = textBackdropBrush(dc)) {
             RECT area{};
@@ -1703,19 +1736,19 @@ inline LRESULT CALLBACK textInputProcedure(HWND wnd, UINT msg, WPARAM key, LPARA
         }
     }
     if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP || msg == WM_KEYDOWN || msg == WM_KEYUP) && isAltKey(key))
-        return SendMessageW(state.window, msg, key, value);
+        return SendMessageW(editor().window, msg, key, value);
     if (msg == WM_MOUSEWHEEL) {
         POINT cursor{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
         RECT input{};
         GetWindowRect(wnd, &input);
-        if (!PtInRect(&input, cursor)) return SendMessageW(state.window, msg, key, value);
+        if (!PtInRect(&input, cursor)) return SendMessageW(editor().window, msg, key, value);
     }
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
         POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
-        MapWindowPoints(wnd, state.window, &p, 1);
-        if (panModifierHeld()) return SendMessageW(state.window, WM_LBUTTONDOWN, key, MAKELPARAM(p.x, p.y));
+        MapWindowPoints(wnd, editor().window, &p, 1);
+        if (panModifierHeld()) return SendMessageW(editor().window, WM_LBUTTONDOWN, key, MAKELPARAM(p.x, p.y));
         SetFocus(wnd);
-        beginTextDrag(p, state.textAnchor);
+        beginTextDrag(p, editor().textAnchor);
         return 0;
     }
     if (msg == WM_SETTEXT) {
@@ -1725,59 +1758,59 @@ inline LRESULT CALLBACK textInputProcedure(HWND wnd, UINT msg, WPARAM key, LPARA
     }
     if (msg == WM_KEYDOWN && (key == VK_ESCAPE || (key == VK_RETURN && GetKeyState(VK_CONTROL) < 0))) {
         finishTextInput(key == VK_RETURN);
-        SetFocus(state.window);
+        SetFocus(editor().window);
         return 0;
     }
     return DefSubclassProc(wnd, msg, key, value);
 }
 
 inline void insertText(POINT p, size_t editing = noTextAnnotation) {
-    if (state.textInput) {
-        SetFocus(state.textInput);
+    if (editor().textInput) {
+        SetFocus(editor().textInput);
         return;
     }
-    state.textInput = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-                                     0, 0, 0, 0, state.window, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!state.textInput) return;
-    if (!SetWindowSubclass(state.textInput, textInputProcedure, 1, 0)) {
+    editor().textInput = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                     0, 0, 0, 0, editor().window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!editor().textInput) return;
+    if (!SetWindowSubclass(editor().textInput, textInputProcedure, 1, 0)) {
         finishTextInput(false);
         return;
     }
-    state.textAnchor = p;
-    state.editingText = editing;
-    state.draftInk = editing == noTextAnnotation ? annotationColor() : state.annotations[editing].ink;
-    SendMessageW(state.textInput, EM_SETLIMITTEXT, 1000, 0);
-    SendMessageW(state.textInput, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    editor().textAnchor = p;
+    editor().editingText = editing;
+    editor().draftInk = editing == noTextAnnotation ? annotationColor() : editor().annotations[editing].ink;
+    SendMessageW(editor().textInput, EM_SETLIMITTEXT, 1000, 0);
+    SendMessageW(editor().textInput, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     if (editing != noTextAnnotation) {
-        SetWindowTextW(state.textInput, state.annotations[editing].content->c_str());
-        const auto length = state.annotations[editing].content->size();
-        SendMessageW(state.textInput, EM_SETSEL, length, LPARAM(length));
-        InvalidateRect(state.window, &state.view, FALSE);
+        SetWindowTextW(editor().textInput, editor().annotations[editing].content->c_str());
+        const auto length = editor().annotations[editing].content->size();
+        SendMessageW(editor().textInput, EM_SETSEL, length, LPARAM(length));
+        InvalidateRect(editor().window, &editor().view, FALSE);
     }
     layoutTextInput();
-    ShowWindow(state.textInput, SW_SHOW);
-    SetFocus(state.textInput);
-    InvalidateRect(state.window, &state.textBox, FALSE);
-    InvalidateRect(state.window, &state.buttons[Clear], FALSE);
+    ShowWindow(editor().textInput, SW_SHOW);
+    SetFocus(editor().textInput);
+    InvalidateRect(editor().window, &editor().textBox, FALSE);
+    InvalidateRect(editor().window, &editor().buttons[Clear], FALSE);
 }
 
 inline void startOCR(bool extract, bool english) {
-    if (state.worker.joinable()) return;
+    if (editor().worker.joinable()) return;
     HGLOBAL dib = exportImage(true);
     if (!dib) return;
-    state.cancel.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!state.cancel.h) { GlobalFree(dib); return; }
-    state.outputIsTranslation = !extract;
-    if (state.activeSettings >= 0) showSettings(-1);
-    EnableWindow(state.outputCopy, FALSE);
-    SetWindowTextW(state.output, app_language::tr(L"Recognizing text…"));
-    state.panelVisible = true;
+    editor().cancel.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!editor().cancel.h) { GlobalFree(dib); return; }
+    editor().outputIsTranslation = !extract;
+    if (editor().activeSettings >= 0) showSettings(-1);
+    EnableWindow(editor().outputCopy, FALSE);
+    SetWindowTextW(editor().output, app_language::tr(L"Recognizing text…"));
+    editor().panelVisible = true;
     layout();
-    ShowWindow(state.output, SW_SHOW);
-    ShowWindow(state.outputCopy, SW_SHOWNA);
-    InvalidateRect(state.window, nullptr, FALSE);
+    ShowWindow(editor().output, SW_SHOW);
+    ShowWindow(editor().outputCopy, SW_SHOWNA);
+    InvalidateRect(editor().window, nullptr, FALSE);
     try {
-        state.worker = std::thread([dib, extract, english, event = state.cancel.h, wnd = state.window] {
+        editor().worker = std::thread([dib, extract, english, event = editor().cancel.h, wnd = editor().window] {
             std::wstring result;
             try {
                 auto operation = extract ? translation::Operation::Extract : translation::Operation::Translate;
@@ -1785,26 +1818,26 @@ inline void startOCR(bool extract, bool english) {
             } catch (...) {}
             GlobalFree(dib);
             {
-                std::lock_guard<std::mutex> lock(state.mutex);
-                state.outputText = std::move(result);
+                std::lock_guard<std::mutex> lock(editor().mutex);
+                editor().outputText = std::move(result);
             }
             PostMessageW(wnd, finishedText, 0, 0);
         });
     } catch (...) {
         GlobalFree(dib);
-        state.cancel.close();
-        SetWindowTextW(state.output, app_language::tr(L"Could not start offline recognition."));
+        editor().cancel.close();
+        SetWindowTextW(editor().output, app_language::tr(L"Could not start offline recognition."));
     }
 }
 
 inline void selectColor(size_t index) {
     if (index >= ARRAYSIZE(palette)) return;
-    state.colorIndex = index;
-    InvalidateRect(state.window, &state.buttons[ColorPicker], FALSE);
-    if (state.textInput) {
-        state.draftInk = annotationColor();
-        InvalidateRect(state.window, &state.textBox, FALSE);
-        InvalidateRect(state.textInput, nullptr, TRUE);
+    editor().colorIndex = index;
+    InvalidateRect(editor().window, &editor().buttons[ColorPicker], FALSE);
+    if (editor().textInput) {
+        editor().draftInk = annotationColor();
+        InvalidateRect(editor().window, &editor().textBox, FALSE);
+        InvalidateRect(editor().textInput, nullptr, TRUE);
     }
 }
 
@@ -1826,16 +1859,16 @@ inline int translationItemAt(POINT p) {
 inline Tool pickerTool(Picker picker) { return picker == Picker::Palette ? ColorPicker : Translate; }
 
 inline bool paintPicker() {
-    SIZE size = state.picker == Picker::Palette ? paletteSize : translationSize();
-    return floating_card::update(state.pickerWindow, state.pickerOrigin, size, [](Graphics &graphics) {
+    SIZE size = editor().picker == Picker::Palette ? paletteSize : translationSize();
+    return floating_card::update(editor().pickerWindow, editor().pickerOrigin, size, [](Graphics &graphics) {
         Color textColor;
         textColor.SetFromCOLORREF(theme::background);
-        if (state.picker == Picker::Translation) {
+        if (editor().picker == Picker::Translation) {
             for (int i = 0; i < int(ARRAYSIZE(translationChoices)); ++i) {
                 LONG y = palettePadding + i * translationRowHeight;
                 RECT r{palettePadding, y, translationSize().cx - palettePadding, y + translationRowHeight};
                 ui_button::paintText(graphics, r, {Color(0, 0, 0, 0), textColor, 7},
-                                     {i == state.hoveredItem}, app_language::tr(translationChoices[i]));
+                                     {i == editor().hoveredItem}, app_language::tr(translationChoices[i]));
             }
             return;
         }
@@ -1843,11 +1876,11 @@ inline bool paintPicker() {
             float x = float(palettePadding + i % paletteColumns * swatchSize);
             float y = float(palettePadding + i / paletteColumns * swatchSize);
             ui_button::paint(graphics, {x + 1, y + 1, swatchSize - 2, swatchSize - 2},
-                             {Color(0, 0, 0, 0), textColor, 7}, {i == state.hoveredItem}, [&](Color) {
+                             {Color(0, 0, 0, 0), textColor, 7}, {i == editor().hoveredItem}, [&](Color) {
                 auto color = swatchColor(i);
                 SolidBrush swatch(color);
                 graphics.FillEllipse(&swatch, x + 6, y + 6, 22.0f, 22.0f);
-                if (size_t(i) == state.colorIndex) {
+                if (size_t(i) == editor().colorIndex) {
                     int luminance = 54 * color.GetR() + 183 * color.GetG() + 19 * color.GetB();
                     Color ink;
                     ink.SetFromCOLORREF(luminance > 152 * 256 ? theme::primary : theme::background);
@@ -1861,28 +1894,30 @@ inline bool paintPicker() {
 }
 
 inline void closePicker(bool focusEditor) {
-    if (state.picker == Picker::None) return;
-    Tool pickerButton = pickerTool(state.picker);
-    state.picker = Picker::None;
-    if (GetCapture() == state.pickerWindow) ReleaseCapture();
-    ShowWindow(state.pickerWindow, SW_HIDE);
-    InvalidateRect(state.window, &state.buttons[pickerButton], FALSE);
-    if (focusEditor) SetFocus(state.window);
+    if (editor().picker == Picker::None) return;
+    Tool pickerButton = pickerTool(editor().picker);
+    editor().picker = Picker::None;
+    if (GetCapture() == editor().pickerWindow) ReleaseCapture();
+    ShowWindow(editor().pickerWindow, SW_HIDE);
+    InvalidateRect(editor().window, &editor().buttons[pickerButton], FALSE);
+    if (focusEditor) SetFocus(editor().window);
 }
 
 inline void acceptPickerItem(int index) {
-    Picker picker = state.picker;
+    Picker picker = editor().picker;
     closePicker(true);
     if (picker == Picker::Palette) selectColor(index);
     else if (picker == Picker::Translation) {
-        state.translationDirection = index;
-        startOCR(false, index == 0);
+        editor().translationDirection = index;
+        if (editor().hooks.translate) editor().hooks.translate(index == 0);
+        else startOCR(false, index == 0);
     }
 }
 
 inline LRESULT CALLBACK pickerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value) {
+    EditorScope scope(GetWindow(wnd, GW_OWNER));
     POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
-    auto itemAt = [&]() { return state.picker == Picker::Palette ? swatchAt(p) : translationItemAt(p); };
+    auto itemAt = [&]() { return editor().picker == Picker::Palette ? swatchAt(p) : translationItemAt(p); };
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: ValidateRect(wnd, nullptr); return 0;
@@ -1892,31 +1927,31 @@ inline LRESULT CALLBACK pickerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value)
     case WM_CAPTURECHANGED: closePicker(false); return 0;
     case WM_RBUTTONDOWN: closePicker(true); return 0;
     case WM_MOUSEMOVE: {
-        if (state.picker == Picker::None) return 0;
+        if (editor().picker == Picker::None) return 0;
         int index = itemAt();
-        if (index != state.hoveredItem) {
-            state.hoveredItem = index;
+        if (index != editor().hoveredItem) {
+            editor().hoveredItem = index;
             paintPicker();
         }
         SetCursor(LoadCursorW(nullptr, index >= 0 ? IDC_HAND : IDC_ARROW));
         return 0;
     }
     case WM_LBUTTONDOWN: {
-        if (state.picker == Picker::None) return 0;
+        if (editor().picker == Picker::None) return 0;
         int index = itemAt();
         if (index >= 0) acceptPickerItem(index);
         else closePicker(false);
         return 0;
     }
     case WM_KEYDOWN: {
-        if (state.picker == Picker::None) return 0;
+        if (editor().picker == Picker::None) return 0;
         if (key == VK_ESCAPE) {
             closePicker(true);
             return 0;
         }
-        const bool colors = state.picker == Picker::Palette;
-        int index = state.hoveredItem;
-        if (index < 0) index = colors ? int(state.colorIndex) : state.translationDirection;
+        const bool colors = editor().picker == Picker::Palette;
+        int index = editor().hoveredItem;
+        if (index < 0) index = colors ? int(editor().colorIndex) : editor().translationDirection;
         if (key == VK_RETURN || key == VK_SPACE) {
             acceptPickerItem(index);
             return 0;
@@ -1925,7 +1960,7 @@ inline LRESULT CALLBACK pickerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value)
         else if (colors && key == VK_RIGHT && index % paletteColumns < paletteColumns - 1) ++index;
         else if (key == VK_UP) index -= colors ? paletteColumns : 1;
         else if (key == VK_DOWN) index += colors ? paletteColumns : 1;
-        state.hoveredItem = std::clamp(index, 0, int(colors ? ARRAYSIZE(palette) : ARRAYSIZE(translationChoices)) - 1);
+        editor().hoveredItem = std::clamp(index, 0, int(colors ? ARRAYSIZE(palette) : ARRAYSIZE(translationChoices)) - 1);
         paintPicker();
         return 0;
     }
@@ -1934,16 +1969,16 @@ inline LRESULT CALLBACK pickerProc(HWND wnd, UINT msg, WPARAM key, LPARAM value)
 }
 
 inline void showPicker(Picker picker) {
-    if (state.picker != Picker::None) {
-        bool same = state.picker == picker;
+    if (editor().picker != Picker::None) {
+        bool same = editor().picker == picker;
         closePicker(same);
         if (same) return;
     }
     const Tool tool = pickerTool(picker);
-    RECT button = state.buttons[tool];
+    RECT button = editor().buttons[tool];
     POINT top{(button.left + button.right) / 2, button.top}, bottom{top.x, button.bottom};
-    ClientToScreen(state.window, &top);
-    ClientToScreen(state.window, &bottom);
+    ClientToScreen(editor().window, &top);
+    ClientToScreen(editor().window, &bottom);
     RECT work = capture_cards::workArea(MonitorFromPoint(bottom, MONITOR_DEFAULTTONEAREST));
     constexpr LONG inset = floating_card::shadowInset;
     SIZE size = picker == Picker::Palette ? paletteSize : translationSize();
@@ -1952,79 +1987,79 @@ inline void showPicker(Picker picker) {
     LONG y = bottom.y + 6 - inset;
     if (y + h > work.bottom) y = top.y - 6 - size.cy - inset;
     y = std::clamp(y, work.top, std::max(work.top, work.bottom - h));
-    state.pickerOrigin = {x, y};
-    state.hoveredItem = picker == Picker::Palette ? int(state.colorIndex) : state.translationDirection;
-    state.picker = picker;
+    editor().pickerOrigin = {x, y};
+    editor().hoveredItem = picker == Picker::Palette ? int(editor().colorIndex) : editor().translationDirection;
+    editor().picker = picker;
     if (!paintPicker()) {
-        state.picker = Picker::None;
+        editor().picker = Picker::None;
         return;
     }
-    InvalidateRect(state.window, &state.buttons[tool], FALSE);
-    ShowWindow(state.pickerWindow, SW_SHOW);
-    SetForegroundWindow(state.pickerWindow);
-    SetFocus(state.pickerWindow);
-    SetCapture(state.pickerWindow);
+    InvalidateRect(editor().window, &editor().buttons[tool], FALSE);
+    ShowWindow(editor().pickerWindow, SW_SHOW);
+    SetForegroundWindow(editor().pickerWindow);
+    SetFocus(editor().pickerWindow);
+    SetCapture(editor().pickerWindow);
 }
 
 inline void refreshLanguage() {
     closePicker(false);
-    SetWindowTextW(state.window, app_language::tr(L"VeilShot · Workbench"));
-    if (state.outputCopy) SetWindowTextW(state.outputCopy, app_language::tr(L"Copy text"));
-    if (state.pickerWindow) SetWindowTextW(state.pickerWindow, app_language::tr(L"VeilShot Options"));
-    if (state.tooltip) {
-        SendMessageW(state.tooltip, TTM_POP, 0, 0);
+    SetWindowTextW(editor().window, app_language::tr(L"VeilShot · Workbench"));
+    if (editor().outputCopy) SetWindowTextW(editor().outputCopy, app_language::tr(L"Copy text"));
+    if (editor().pickerWindow) SetWindowTextW(editor().pickerWindow, app_language::tr(L"VeilShot Options"));
+    if (editor().tooltip) {
+        SendMessageW(editor().tooltip, TTM_POP, 0, 0);
         for (UINT_PTR i = 0; i < ToolCount; ++i) {
             TOOLINFOW tip{sizeof(tip)};
-            tip.hwnd = state.window;
+            tip.hwnd = editor().window;
             tip.uId = i + 1;
             tip.lpszText = const_cast<wchar_t *>(app_language::tr(labels[i]));
-            SendMessageW(state.tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tip));
+            SendMessageW(editor().tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tip));
         }
     }
     layout();
-    InvalidateRect(state.window, nullptr, FALSE);
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline bool cropChanged() {
     const RECT full{0, 0, imageWidth(), imageHeight()};
-    return state.crop.turns || !EqualRect(&full, &state.crop.bounds);
+    return editor().crop.turns || !EqualRect(&full, &editor().crop.bounds);
 }
 
 inline void startCrop() {
     closePicker(false);
-    if (state.activeSettings >= 0) showSettings(-1);
+    if (editor().activeSettings >= 0) showSettings(-1);
     hidePanel();
-    state.crop.active = true;
-    state.crop.previousZoom = state.zoom;
-    state.crop.previousOffset = state.viewOffset;
-    state.crop.bounds = {0, 0, imageWidth(), imageHeight()};
+    editor().crop.active = true;
+    editor().crop.previousZoom = editor().zoom;
+    editor().crop.previousOffset = editor().viewOffset;
+    editor().crop.bounds = {0, 0, imageWidth(), imageHeight()};
     setZoom(0);
 }
 
 inline void finishCrop(bool applied) {
-    const double zoom = applied ? 0 : state.crop.previousZoom;
-    const POINT offset = applied ? POINT{} : state.crop.previousOffset;
-    state.crop = {};
-    if (GetCapture() == state.window) ReleaseCapture();
-    state.zoom = zoom;
-    state.viewOffset = offset;
-    state.preview.reset();
+    const double zoom = applied ? 0 : editor().crop.previousZoom;
+    const POINT offset = applied ? POINT{} : editor().crop.previousOffset;
+    editor().crop = {};
+    if (GetCapture() == editor().window) ReleaseCapture();
+    editor().zoom = zoom;
+    editor().viewOffset = offset;
+    editor().preview.reset();
     layout();
-    InvalidateRect(state.window, nullptr, FALSE);
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline void selectCropRatio(CropRatio ratio) {
-    if (state.crop.ratio == ratio) return;
+    if (editor().crop.ratio == ratio) return;
     const SIZE size = viewImageSize();
-    const SIZE units = cropRatioUnits(ratio, state.crop.turns % 2 != 0);
+    const SIZE units = cropRatioUnits(ratio, editor().crop.turns % 2 != 0);
     if (units.cx) {
-        RECT bounds = centerCrop(state.crop.bounds, units);
+        RECT bounds = centerCrop(editor().crop.bounds, units);
         if (IsRectEmpty(&bounds)) bounds = centerCrop({0, 0, size.cx, size.cy}, units);
         if (IsRectEmpty(&bounds)) return;
-        state.crop.bounds = bounds;
+        editor().crop.bounds = bounds;
     }
-    state.crop.ratio = ratio;
-    InvalidateRect(state.window, nullptr, FALSE);
+    editor().crop.ratio = ratio;
+    InvalidateRect(editor().window, nullptr, FALSE);
 }
 
 inline bool rotateBitmap(Bitmap &surface, int turns) {
@@ -2033,28 +2068,28 @@ inline bool rotateBitmap(Bitmap &surface, int turns) {
 }
 
 inline void rotateCrop() {
-    const int turns = (state.crop.turns + 1) % 4;
+    const int turns = (editor().crop.turns + 1) % 4;
     std::unique_ptr<Bitmap> rotated;
     if (turns) {
-        rotated = state.annotations.empty() ? cloneCanvasImage(*state.image) : flattenAnnotations(false);
+        rotated = editor().annotations.empty() ? cloneCanvasImage(*editor().image) : flattenAnnotations(false);
         if (!rotated || !rotateBitmap(*rotated, turns)) {
-            toast::show(state.window, app_language::tr(L"Could not rotate the image."), toast::Kind::Error);
+            toast::show(editor().window, app_language::tr(L"Could not rotate the image."), toast::Kind::Error);
             return;
         }
     }
-    state.crop.bounds = rotateCropClockwise(state.crop.bounds, viewImageSize().cy);
-    state.crop.rotated = std::move(rotated);
-    state.crop.turns = turns;
-    state.preview.reset();
+    editor().crop.bounds = rotateCropClockwise(editor().crop.bounds, viewImageSize().cy);
+    editor().crop.rotated = std::move(rotated);
+    editor().crop.turns = turns;
+    editor().preview.reset();
     setZoom(0);
 }
 
 inline void resetCrop() {
-    state.crop.turns = 0;
-    state.crop.ratio = CropRatio::Free;
-    state.crop.rotated.reset();
-    state.crop.bounds = {0, 0, imageWidth(), imageHeight()};
-    state.preview.reset();
+    editor().crop.turns = 0;
+    editor().crop.ratio = CropRatio::Free;
+    editor().crop.rotated.reset();
+    editor().crop.bounds = {0, 0, imageWidth(), imageHeight()};
+    editor().preview.reset();
     setZoom(0);
 }
 
@@ -2070,17 +2105,17 @@ inline bool applyCrop() {
         finishCrop(false);
         return true;
     }
-    const RECT bounds = state.crop.bounds;
+    const RECT bounds = editor().crop.bounds;
     auto image = cloneCrop(viewImage(), bounds);
     if (!image) return false;
-    const bool flattenedText = state.crop.turns && !state.annotations.empty();
-    const bool rasterEdited = state.rasterEdited || flattenedText;
+    const bool flattenedText = editor().crop.turns && !editor().annotations.empty();
+    const bool rasterEdited = editor().rasterEdited || flattenedText;
     std::unique_ptr<Bitmap> original;
     if (rasterEdited) {
-        Bitmap &base = state.originalImage && state.rasterEdited ? *state.originalImage : *state.image;
-        if (state.crop.turns) {
+        Bitmap &base = editor().originalImage && editor().rasterEdited ? *editor().originalImage : *editor().image;
+        if (editor().crop.turns) {
             auto rotated = cloneCanvasImage(base);
-            if (!rotated || !rotateBitmap(*rotated, state.crop.turns)) return false;
+            if (!rotated || !rotateBitmap(*rotated, editor().crop.turns)) return false;
             original = cloneCrop(*rotated, bounds);
         } else {
             original = cloneCrop(base, bounds);
@@ -2090,8 +2125,8 @@ inline bool applyCrop() {
     std::vector<TextAnnotation> annotations;
     std::vector<ShapeAnnotation> shapes;
     try {
-        for (const auto &source : state.shapes) {
-            auto shape = orientedShape(source, state.crop.turns);
+        for (const auto &source : editor().shapes) {
+            auto shape = orientedShape(source, editor().crop.turns);
             const auto &b = shape.bounds;
             const float padding = shape.thickness / 2;
             const RectF ink(b.X - padding, b.Y - padding, b.Width + 2 * padding, b.Height + 2 * padding);
@@ -2104,7 +2139,7 @@ inline bool applyCrop() {
     }
     if (!flattenedText) {
         try {
-            for (auto text : state.annotations) {
+            for (auto text : editor().annotations) {
                 const RectF ink(text.position.x + text.bounds.X, text.position.y + text.bounds.Y,
                                 text.bounds.Width, text.bounds.Height);
                 if (!ink.IntersectsWith(ui_button::bounds(bounds))) continue;
@@ -2118,20 +2153,20 @@ inline bool applyCrop() {
     }
     EditPatch patch;
     patch.geometry = true;
-    patch.rasterEdited = state.rasterEdited;
+    patch.rasterEdited = editor().rasterEdited;
     if (!saveEditPatch(std::move(patch))) return false;
-    auto &saved = state.undo.back();
-    saved.image = std::move(state.image);
-    saved.original = std::move(state.originalImage);
-    saved.annotations = std::move(state.annotations);
-    saved.shapes = std::move(state.shapes);
-    state.historyBytes += saved.pixelBytes();
+    auto &saved = editor().undo.back();
+    saved.image = std::move(editor().image);
+    saved.original = std::move(editor().originalImage);
+    saved.annotations = std::move(editor().annotations);
+    saved.shapes = std::move(editor().shapes);
+    editor().historyBytes += saved.pixelBytes();
     trimHistory();
-    state.image = std::move(image);
-    state.originalImage = std::move(original);
-    state.annotations = std::move(annotations);
-    state.shapes = std::move(shapes);
-    state.rasterEdited = rasterEdited;
+    editor().image = std::move(image);
+    editor().originalImage = std::move(original);
+    editor().annotations = std::move(annotations);
+    editor().shapes = std::move(shapes);
+    editor().rasterEdited = rasterEdited;
     finishCrop(true);
     invalidateEdit();
     return true;
@@ -2139,40 +2174,47 @@ inline bool applyCrop() {
 
 inline bool enabled(Tool tool) {
     if (tool >= CropFree && tool <= CropReset) {
-        if (!state.crop.active) return false;
-        if (tool == CropReset) return cropChanged() || state.crop.ratio != CropRatio::Free;
+        if (!editor().crop.active) return false;
+        if (tool == CropReset) return cropChanged() || editor().crop.ratio != CropRatio::Free;
         if (tool == CropRectangle) {
-            const SIZE units = cropRatioUnits(CropRatio::Rectangle, state.crop.turns % 2 != 0);
+            const SIZE units = cropRatioUnits(CropRatio::Rectangle, editor().crop.turns % 2 != 0);
             const SIZE size = viewImageSize();
             return size.cx >= units.cx && size.cy >= units.cy;
         }
         return true;
     }
-    if (state.crop.active && tool != Crop && (tool < MinimizeWindow || tool >= SystemSettingsButton)) return false;
+    if (editor().crop.active && tool != Crop && (tool < MinimizeWindow || tool >= SystemSettingsButton)) return false;
     if (tool >= MinimizeWindow) return true;
-    if (tool == Undo) return !state.dragging && state.movingShape == noShape && !state.undo.empty();
-    if (tool == Redo) return !state.dragging && state.movingShape == noShape && !state.redo.empty();
+    if (tool == Undo) return !editor().dragging && editor().movingShape == noShape && !editor().undo.empty();
+    if (tool == Redo) return !editor().dragging && editor().movingShape == noShape && !editor().redo.empty();
     if (tool == Clear)
-        return state.image && !state.dragging && !state.draggingText &&
-               state.movingShape == noShape &&
-               (state.rasterEdited || !state.annotations.empty() || !state.shapes.empty() || state.textInput);
+        return editor().image && !editor().dragging && !editor().draggingText &&
+               editor().movingShape == noShape &&
+               (editor().rasterEdited || !editor().annotations.empty() || !editor().shapes.empty() || editor().textInput);
     return tool == Screenshot || tool == Import || tool == ColorPicker ||
-           (state.image && (!(tool == Extract || tool == Translate) || !state.worker.joinable()));
+           (editor().image && (!(tool == Extract || tool == Translate) || !editor().worker.joinable()));
 }
 
 inline void activate(Tool tool) {
     if (tool != Text && tool != ColorPicker && tool != Clear && tool < MinimizeWindow) finishTextInput(true);
     if (!enabled(tool)) return;
     if (drawingTool(tool)) {
-        state.tool = tool;
-        if (tool == Text) insertText({imageWidth() / 3, imageHeight() / 3});
-        InvalidateRect(state.window, nullptr, FALSE);
+        editor().tool = tool;
+        if (tool == Text) {
+            const RECT &canvas = editor().canvas;
+            if (editor().selectionMode)
+                insertText({canvas.left + (canvas.right - canvas.left) / 3,
+                            canvas.top + (canvas.bottom - canvas.top) / 3});
+            else
+                insertText({imageWidth() / 3, imageHeight() / 3});
+        }
+        InvalidateRect(editor().window, nullptr, FALSE);
         return;
     }
     switch (tool) {
-    case Screenshot: if (allowReplace()) state.hooks.capture(); break;
+    case Screenshot: if (allowReplace()) editor().hooks.capture(); break;
     case Import: importImage(); break;
-    case Crop: if (state.crop.active) finishCrop(false); else startCrop(); break;
+    case Crop: if (editor().crop.active) finishCrop(false); else startCrop(); break;
     case CropFree: selectCropRatio(CropRatio::Free); break;
     case CropSquare: selectCropRatio(CropRatio::Square); break;
     case CropRectangle: selectCropRatio(CropRatio::Rectangle); break;
@@ -2180,7 +2222,7 @@ inline void activate(Tool tool) {
     case CropReset: resetCrop(); break;
     case CropCancel: finishCrop(false); break;
     case CropApply:
-        if (!applyCrop()) toast::show(state.window, app_language::tr(L"Could not crop the image."), toast::Kind::Error);
+        if (!applyCrop()) toast::show(editor().window, app_language::tr(L"Could not crop the image."), toast::Kind::Error);
         break;
     case Extract: startOCR(true, false); break;
     case Translate: showPicker(Picker::Translation); break;
@@ -2189,27 +2231,27 @@ inline void activate(Tool tool) {
     case Redo: stepHistory(true); break;
     case Clear: clearCanvasEdits(); break;
     case Save: save(); break;
-    case MinimizeWindow: ShowWindow(state.window, SW_MINIMIZE); break;
+    case MinimizeWindow: ShowWindow(editor().window, SW_MINIMIZE); break;
     case MaximizeWindow:
-        ShowWindow(state.window, IsZoomed(state.window) ? SW_RESTORE : SW_MAXIMIZE);
+        ShowWindow(editor().window, IsZoomed(editor().window) ? SW_RESTORE : SW_MAXIMIZE);
         break;
-    case CloseWindow: SendMessageW(state.window, WM_CLOSE, 0, 0); break;
+    case CloseWindow: SendMessageW(editor().window, WM_CLOSE, 0, 0); break;
     case SystemSettingsButton:
     case ShortcutSettingsButton:
     case HistoryButton: {
         const int section = tool - SystemSettingsButton;
-        showSettings(state.activeSettings == section ? -1 : section);
+        showSettings(editor().activeSettings == section ? -1 : section);
         break;
     }
     case Done: {
         auto image = exportImage();
-        if (image && state.hooks.done(image)) {
-            state.savedRevision = state.revision;
-            state.dirty = false;
+        if (image && editor().hooks.done(image)) {
+            editor().savedRevision = editor().revision;
+            editor().dirty = false;
             hidePanel();
-            ShowWindow(state.window, SW_HIDE);
+            ShowWindow(editor().window, SW_HIDE);
         } else {
-            toast::show(state.window, app_language::tr(L"Could not create the edited screenshot."), toast::Kind::Error);
+            toast::show(editor().window, app_language::tr(L"Could not create the edited screenshot."), toast::Kind::Error);
         }
         break;
     }
@@ -2218,9 +2260,9 @@ inline void activate(Tool tool) {
 }
 
 inline bool handleHistoryShortcut(const MSG &message) {
-    if (message.message != WM_KEYDOWN || !state.window ||
-        message.hwnd == state.textInput ||
-        (message.hwnd != state.window && !IsChild(state.window, message.hwnd)) ||
+    if (message.message != WM_KEYDOWN || !editor().window ||
+        message.hwnd == editor().textInput ||
+        (message.hwnd != editor().window && !IsChild(editor().window, message.hwnd)) ||
         GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0) return false;
     if (message.wParam == 'Z') activate(GetKeyState(VK_SHIFT) < 0 ? Redo : Undo);
     else if (message.wParam == 'Y') activate(Redo);
@@ -2229,28 +2271,34 @@ inline bool handleHistoryShortcut(const MSG &message) {
 }
 
 inline void paintCanvasImage(Graphics &graphics, POINT offset = {}) {
-    RECT r = state.view, visible{};
-    if (!IntersectRect(&visible, &r, &state.canvas)) return;
+    RECT r = editor().view, visible{};
+    if (!IntersectRect(&visible, &r, &editor().canvas)) return;
     OffsetRect(&r, offset.x, offset.y);
     OffsetRect(&visible, offset.x, offset.y);
-    RECT clip = state.canvas;
+    RECT clip = editor().canvas;
     OffsetRect(&clip, offset.x, offset.y);
     const auto canvasState = graphics.Save();
     graphics.SetClip(Rect(int(clip.left), int(clip.top), clip.right - clip.left, clip.bottom - clip.top));
     int w = r.right - r.left, h = r.bottom - r.top;
     int visibleWidth = visible.right - visible.left, visibleHeight = visible.bottom - visible.top;
-    const bool rasterGesture = state.dragging && !shapeTool(state.tool);
+    const bool rasterGesture = editor().dragging && !shapeTool(editor().tool);
     const bool gesturePreview = rasterGesture && updateGestureRaster();
-    if (!state.preview) {
+    if (editor().selectionMode) {
+        auto &image = gesturePreview ? *editor().gestureRaster : *editor().image;
+        graphics.SetInterpolationMode(InterpolationModeNearestNeighbor);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+        graphics.DrawImage(&image, Rect(int(visible.left), int(visible.top), visibleWidth, visibleHeight),
+                           visible.left - r.left, visible.top - r.top, visibleWidth, visibleHeight, UnitPixel);
+    } else if (!editor().preview) {
         // Cache only the visible area, even if the zoomed image is much larger than the window.
-        state.preview = std::make_unique<Bitmap>(visibleWidth, visibleHeight, PixelFormat32bppARGB);
-        Graphics scaled(state.preview.get());
-        auto &image = gesturePreview ? *state.gestureRaster : viewImage();
+        editor().preview = std::make_unique<Bitmap>(visibleWidth, visibleHeight, PixelFormat32bppARGB);
+        Graphics scaled(editor().preview.get());
+        auto &image = gesturePreview ? *editor().gestureRaster : viewImage();
         if (EqualRect(&r, &visible)) {
             capture_cards::drawScaledImage(scaled, image, {0, 0, w, h});
         } else {
             const float sx = float(image.GetWidth()) / w, sy = float(image.GetHeight()) / h;
-            scaled.SetInterpolationMode(state.panning ? InterpolationModeBilinear : InterpolationModeHighQualityBicubic);
+            scaled.SetInterpolationMode(editor().panning ? InterpolationModeBilinear : InterpolationModeHighQualityBicubic);
             scaled.SetPixelOffsetMode(PixelOffsetModeHalf);
             ImageAttributes edges;
             edges.SetWrapMode(WrapModeTileFlipXY);
@@ -2259,8 +2307,9 @@ inline void paintCanvasImage(Graphics &graphics, POINT offset = {}) {
                              visibleWidth * sx, visibleHeight * sy, UnitPixel, &edges);
         }
     }
-    graphics.DrawImage(state.preview.get(), int(visible.left), int(visible.top), visibleWidth, visibleHeight);
-    if (state.dragging || !state.shapes.empty() || (!state.crop.rotated && !state.annotations.empty())) {
+    if (!editor().selectionMode)
+        graphics.DrawImage(editor().preview.get(), int(visible.left), int(visible.top), visibleWidth, visibleHeight);
+    if (editor().dragging || !editor().shapes.empty() || (!editor().crop.rotated && !editor().annotations.empty())) {
         auto saved = graphics.Save();
         graphics.SetClip(Rect(int(visible.left), int(visible.top), visibleWidth, visibleHeight), CombineModeIntersect);
         graphics.TranslateTransform(float(r.left), float(r.top));
@@ -2268,52 +2317,52 @@ inline void paintCanvasImage(Graphics &graphics, POINT offset = {}) {
         graphics.ScaleTransform(float(w) / imageSize.cx, float(h) / imageSize.cy);
         if (rasterGesture && !gesturePreview) drawGesture(graphics);
         paintShapes(graphics, true);
-        if (!state.crop.rotated) paintAnnotations(graphics, true);
+        if (!editor().crop.rotated) paintAnnotations(graphics, true);
         graphics.Restore(saved);
     }
     graphics.Restore(canvasState);
 }
 
 inline HBRUSH textBackdropBrush(HDC dc) {
-    if (state.textBackdrop) return state.textBackdrop;
+    if (editor().textBackdrop) return editor().textBackdrop;
     RECT area{};
-    GetClientRect(state.textInput, &area);
+    GetClientRect(editor().textInput, &area);
     HDC layer = CreateCompatibleDC(dc);
     if (!layer) return nullptr;
     HBITMAP backdropBitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
     auto previous = backdropBitmap ? SelectObject(layer, backdropBitmap) : nullptr;
     if (previous) {
-        paintCanvasBackground(layer, area, {state.canvas.left - state.textBox.left - textBoxInset,
-                                            state.canvas.top - state.textBox.top - textBoxVerticalInset});
+        paintCanvasBackground(layer, area, {editor().canvas.left - editor().textBox.left - textBoxInset,
+                                            editor().canvas.top - editor().textBox.top - textBoxVerticalInset});
         {
             Graphics graphics(layer);
             graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
             graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-            paintCanvasImage(graphics, {-state.textBox.left - textBoxInset,
-                                        -state.textBox.top - textBoxVerticalInset});
+            paintCanvasImage(graphics, {-editor().textBox.left - textBoxInset,
+                                        -editor().textBox.top - textBoxVerticalInset});
         }
         SelectObject(layer, previous);
-        state.textBackdrop = CreatePatternBrush(backdropBitmap);
+        editor().textBackdrop = CreatePatternBrush(backdropBitmap);
     }
     if (backdropBitmap) DeleteObject(backdropBitmap);
     DeleteDC(layer);
-    return state.textBackdrop;
+    return editor().textBackdrop;
 }
 
 inline void paintTextDragPreview(Graphics &graphics) {
     wchar_t text[1001]{};
-    int length = GetWindowTextW(state.textInput, text, ARRAYSIZE(text));
+    int length = GetWindowTextW(editor().textInput, text, ARRAYSIZE(text));
     if (!length) return;
-    auto firstLine = SendMessageW(state.textInput, EM_GETFIRSTVISIBLELINE, 0, 0);
-    int offset = std::clamp(int(SendMessageW(state.textInput, EM_LINEINDEX, WPARAM(firstLine), 0)), 0, length);
-    RECT area = state.textBox;
+    auto firstLine = SendMessageW(editor().textInput, EM_GETFIRSTVISIBLELINE, 0, 0);
+    int offset = std::clamp(int(SendMessageW(editor().textInput, EM_LINEINDEX, WPARAM(firstLine), 0)), 0, length);
+    RECT area = editor().textBox;
     InflateRect(&area, -textBoxInset, -textBoxVerticalInset);
     HDC dc = graphics.GetHDC();
     if (!dc) return;
     int saved = SaveDC(dc);
     if (saved) {
-        if (state.textFont) SelectObject(dc, state.textFont);
-        SetTextColor(dc, RGB(state.draftInk.GetR(), state.draftInk.GetG(), state.draftInk.GetB()));
+        if (editor().textFont) SelectObject(dc, editor().textFont);
+        SetTextColor(dc, RGB(editor().draftInk.GetR(), editor().draftInk.GetG(), editor().draftInk.GetB()));
         SetBkMode(dc, TRANSPARENT);
         DrawTextW(dc, text + offset, length - offset, &area,
                   DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK | DT_EDITCONTROL);
@@ -2323,8 +2372,8 @@ inline void paintTextDragPreview(Graphics &graphics) {
 }
 
 inline RECT cropClientBounds() {
-    const auto &view = state.view;
-    const auto &bounds = state.crop.bounds;
+    const auto &view = editor().view;
+    const auto &bounds = editor().crop.bounds;
     const SIZE size = viewImageSize();
     auto x = [&](LONG pixel) { return view.left + MulDiv(pixel, view.right - view.left, size.cx); };
     auto y = [&](LONG pixel) { return view.top + MulDiv(pixel, view.bottom - view.top, size.cy); };
@@ -2332,7 +2381,7 @@ inline RECT cropClientBounds() {
 }
 
 inline int cropHit(POINT point) {
-    if (!PtInRect(&state.canvas, point)) return CropNone;
+    if (!PtInRect(&editor().canvas, point)) return CropNone;
     const RECT bounds = cropClientBounds();
     constexpr int reach = 7;
     RECT hit = bounds;
@@ -2358,18 +2407,18 @@ inline LPCWSTR cropCursor(int edges) {
 
 inline void moveCrop(POINT point) {
     const SIZE size = viewImageSize();
-    const POINT diff{MulDiv(point.x - state.crop.origin.x, size.cx, state.view.right - state.view.left),
-                     MulDiv(point.y - state.crop.origin.y, size.cy, state.view.bottom - state.view.top)};
-    const auto bounds = resizeCrop(state.crop.dragStart, state.crop.edges, diff, size,
-                                   cropRatioUnits(state.crop.ratio, state.crop.turns % 2 != 0));
-    if (EqualRect(&bounds, &state.crop.bounds)) return;
-    state.crop.bounds = bounds;
-    InvalidateRect(state.window, &state.canvas, FALSE);
-    InvalidateRect(state.window, &state.cropSize, FALSE);
+    const POINT diff{MulDiv(point.x - editor().crop.origin.x, size.cx, editor().view.right - editor().view.left),
+                     MulDiv(point.y - editor().crop.origin.y, size.cy, editor().view.bottom - editor().view.top)};
+    const auto bounds = resizeCrop(editor().crop.dragStart, editor().crop.edges, diff, size,
+                                   cropRatioUnits(editor().crop.ratio, editor().crop.turns % 2 != 0));
+    if (EqualRect(&bounds, &editor().crop.bounds)) return;
+    editor().crop.bounds = bounds;
+    InvalidateRect(editor().window, &editor().canvas, FALSE);
+    InvalidateRect(editor().window, &editor().cropSize, FALSE);
 }
 
 inline void paintCropSelection(Graphics &graphics, Color navy, Color white) {
-    const auto canvas = ui_button::bounds(state.canvas);
+    const auto canvas = ui_button::bounds(editor().canvas);
     const auto box = ui_button::bounds(cropClientBounds());
     const auto saved = graphics.Save();
     graphics.SetClip(canvas, CombineModeIntersect);
@@ -2400,12 +2449,45 @@ inline void paintCropSelection(Graphics &graphics, Color navy, Color white) {
     graphics.Restore(saved);
 }
 
+inline void paintTextEditor(Graphics &graphics, Color background) {
+    if (editor().textInput) {
+        const auto r = editor().textBox;
+        constexpr float handleRadius = 4.5f;
+        constexpr float sideInset = 6;
+        const float x = float(r.left) + sideInset, y = float(r.top) + 2;
+        const float w = float(r.right - r.left) - 2 * sideInset, h = float(r.bottom - r.top) - 4;
+        constexpr float diameter = 8;
+        GraphicsPath frame;
+        frame.AddArc(x, y, diameter, diameter, 180, 90);
+        frame.AddArc(x + w - diameter, y, diameter, diameter, 270, 90);
+        frame.AddArc(x + w - diameter, y + h - diameter, diameter, diameter, 0, 90);
+        frame.AddArc(x, y + h - diameter, diameter, diameter, 90, 90);
+        frame.CloseFigure();
+        const auto saved = graphics.Save();
+        graphics.SetSmoothingMode(SmoothingModeHighQuality);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        const Color ink = editor().draftInk;
+        Pen accent(Color(210, ink.GetR(), ink.GetG(), ink.GetB()), 2.0f);
+        graphics.DrawPath(&accent, &frame);
+        SolidBrush handle(ink);
+        Pen handleEdge(background, 1.5f);
+        const float centerY = y + h / 2;
+        for (float centerX : {x, x + w}) {
+            const RectF dot(centerX - handleRadius, centerY - handleRadius, 2 * handleRadius, 2 * handleRadius);
+            graphics.FillEllipse(&handle, dot);
+            graphics.DrawEllipse(&handleEdge, dot);
+        }
+        graphics.Restore(saved);
+        if (editor().textDragPreview) paintTextDragPreview(graphics);
+    }
+}
+
 inline void paint(HDC dc, RECT client) {
     fill(dc, client, theme::background);
-    paintCanvasBackground(dc, {client.left, state.canvas.top, client.right, client.bottom},
-                          {state.canvas.left, state.canvas.top});
-    if (state.logo)
-        DrawIconEx(dc, 13, (toolbarHeight - 24) / 2, state.logo, 24, 24, 0, nullptr, DI_NORMAL);
+    paintCanvasBackground(dc, {client.left, editor().canvas.top, client.right, client.bottom},
+                          {editor().canvas.left, editor().canvas.top});
+    if (editor().logo)
+        DrawIconEx(dc, 13, (toolbarHeight - 24) / 2, editor().logo, 24, 24, 0, nullptr, DI_NORMAL);
     Graphics graphics(dc);
     graphics.SetSmoothingMode(SmoothingModeHighQuality);
     graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -2415,39 +2497,39 @@ inline void paint(HDC dc, RECT client) {
     background.SetFromCOLORREF(theme::background);
     canvasBackground.SetFromCOLORREF(theme::canvasBackground);
     Pen divider(Color(35, primary.GetR(), primary.GetG(), primary.GetB()));
-    const Tool shownTool = state.panning || panModifierHeld() ? Pan : state.tool;
+    const Tool shownTool = editor().panning || panModifierHeld() ? Pan : editor().tool;
     auto paintGroup = [&](ToolGroup group) {
-        const RECT first = state.buttons[group.first], last = state.buttons[group.last];
+        const RECT first = editor().buttons[group.first], last = editor().buttons[group.last];
         const RectF bounds(float(first.left - groupPadding), float(first.top - groupVerticalPadding),
                            float(last.right - first.left + 2 * groupPadding),
                            float(toolSize + 2 * groupVerticalPadding));
         SolidBrush rail(canvasBackground);
         ui_button::fillCapsule(graphics, rail, bounds.X, bounds.Y, bounds.Width, bounds.Height);
         for (int i = group.first; i < group.last; ++i) {
-            float x = state.buttons[i].right + 0.5f;
+            float x = editor().buttons[i].right + 0.5f;
             graphics.DrawLine(&divider, x, float(first.top + 8), x, float(first.bottom - 8));
         }
     };
-    if (state.crop.active) paintGroup({CropFree, CropRectangle});
+    if (editor().crop.active) paintGroup({CropFree, CropRectangle});
     else for (auto group : toolGroups) paintGroup(group);
     for (Tool tool : {Save, Done, CropCancel, CropApply}) {
-        const RECT r = state.buttons[tool];
+        const RECT r = editor().buttons[tool];
         if (IsRectEmpty(&r)) continue;
         ui_button::paintButtonShadow(graphics, {float(r.left), float(r.top), float(r.right - r.left),
                                      float(r.bottom - r.top)}, primary);
     }
     auto paintTool = [&](int i) {
         auto tool = static_cast<Tool>(i);
-        RECT r = state.buttons[i];
+        RECT r = editor().buttons[i];
         if (IsRectEmpty(&r) || (tool == CropReset && !enabled(tool))) return;
-        bool active = (state.crop.active && tool == Crop) ||
-                      (tool >= CropFree && tool <= CropRectangle && tool - CropFree == int(state.crop.ratio)) ||
-                      (state.image && drawingTool(tool) && shownTool == tool) ||
-                      (state.picker != Picker::None && tool == pickerTool(state.picker)) ||
-                      (i >= SystemSettingsButton && state.activeSettings == i - SystemSettingsButton);
+        bool active = (editor().crop.active && tool == Crop) ||
+                      (tool >= CropFree && tool <= CropRectangle && tool - CropFree == int(editor().crop.ratio)) ||
+                      (editor().image && drawingTool(tool) && shownTool == tool) ||
+                      (editor().picker != Picker::None && tool == pickerTool(editor().picker)) ||
+                      (i >= SystemSettingsButton && editor().activeSettings == i - SystemSettingsButton);
         bool usable = enabled(tool);
-        const bool hovered = usable && state.hovered == i;
-        const ui_button::State interaction{hovered, hovered && state.pressed == i, usable};
+        const bool hovered = usable && editor().hovered == i;
+        const ui_button::State interaction{hovered, hovered && editor().pressed == i, usable};
         if (tool == Save || tool == Done || (tool >= CropFree && tool <= CropRectangle) ||
             (tool >= CropCancel && tool <= CropReset)) {
             const bool selected = active || tool == Done || tool == CropApply;
@@ -2475,27 +2557,27 @@ inline void paint(HDC dc, RECT client) {
     };
     for (int i = Screenshot; i < SystemSettingsButton; ++i)
         if (i != CropReset) paintTool(i);
-    if (state.crop.active) {
-        const auto &b = state.crop.bounds;
+    if (editor().crop.active) {
+        const auto &b = editor().crop.bounds;
         const auto dimensions = std::to_wstring(b.right - b.left) + L" × " +
                                 std::to_wstring(b.bottom - b.top) + L" px";
-        label(graphics, dimensions.c_str(), ui_button::bounds(state.cropSize), imageSizeFontSize, primary);
+        label(graphics, dimensions.c_str(), ui_button::bounds(editor().cropSize), imageSizeFontSize, primary);
     }
-    if (state.image && !IsRectEmpty(&state.view)) {
+    if (editor().image && !IsRectEmpty(&editor().view)) {
         paintCanvasImage(graphics);
-        if (state.crop.active) paintCropSelection(graphics, primary, background);
-        const auto zoom = state.zoomButton;
-        const auto size = state.imageSizeBounds;
+        if (editor().crop.active) paintCropSelection(graphics, primary, background);
+        const auto zoom = editor().zoomButton;
+        const auto size = editor().imageSizeBounds;
         RECT zoomRail{zoom.left, zoom.top, size.right, zoom.bottom};
-        if (state.crop.active) zoomRail.right = zoom.right;
+        if (editor().crop.active) zoomRail.right = zoom.right;
         InflateRect(&zoomRail, groupPadding, groupVerticalPadding);
         const auto rail = ui_button::bounds(zoomRail);
         SolidBrush surface(canvasBackground);
         ui_button::paintButtonShadow(graphics, rail, primary);
         ui_button::fillCapsule(graphics, surface, rail.X, rail.Y, rail.Width, rail.Height);
         ui_button::paintText(graphics, zoom, {Color(0, 0, 0, 0), primary},
-                             {state.zoomHot, state.zoomPressed}, zoomButtonText().c_str());
-        if (!state.crop.active) {
+                             {editor().zoomHot, editor().zoomPressed}, zoomButtonText().c_str());
+        if (!editor().crop.active) {
             const float dividerX = (zoom.right + size.left) / 2.f;
             graphics.DrawLine(&divider, dividerX, float(zoom.top + 8), dividerX, float(zoom.bottom - 8));
             ui_button::buttonLabel(graphics, imageSizeText().c_str(), size, primary, FontStyleRegular, imageSizeFontSize);
@@ -2503,30 +2585,30 @@ inline void paint(HDC dc, RECT client) {
     } else {
         const Color watermark(88, primary.GetR(), primary.GetG(), primary.GetB());
         label(graphics, app_language::tr(L"Capture the screen or import an image to get started"),
-              {float(state.canvas.left), float(state.canvas.top), float(state.canvas.right - state.canvas.left),
-               float(state.canvas.bottom - state.canvas.top)}, 17, watermark, StringAlignmentCenter);
+              {float(editor().canvas.left), float(editor().canvas.top), float(editor().canvas.right - editor().canvas.left),
+               float(editor().canvas.bottom - editor().canvas.top)}, 17, watermark, StringAlignmentCenter);
     }
-    if (state.crop.active) {
+    if (editor().crop.active) {
         if (enabled(CropReset))
-            ui_button::paintButtonShadow(graphics, ui_button::bounds(state.buttons[CropReset]), primary);
+            ui_button::paintButtonShadow(graphics, ui_button::bounds(editor().buttons[CropReset]), primary);
         paintTool(CropReset);
         return;
     }
-    RECT settingsRail = state.buttons[HistoryButton];
-    settingsRail.right = state.buttons[SystemSettingsButton].right;
+    RECT settingsRail = editor().buttons[HistoryButton];
+    settingsRail.right = editor().buttons[SystemSettingsButton].right;
     InflateRect(&settingsRail, groupPadding, groupVerticalPadding);
     const auto rail = ui_button::bounds(settingsRail);
     SolidBrush settingsSurface(canvasBackground);
     ui_button::paintButtonShadow(graphics, rail, primary);
     ui_button::fillCapsule(graphics, settingsSurface, rail.X, rail.Y, rail.Width, rail.Height);
-    const RECT keyboard = state.buttons[ShortcutSettingsButton], gear = state.buttons[SystemSettingsButton];
+    const RECT keyboard = editor().buttons[ShortcutSettingsButton], gear = editor().buttons[SystemSettingsButton];
     const float dividerX = (keyboard.right + gear.left) / 2.f;
     graphics.DrawLine(&divider, dividerX, float(gear.top + 8), dividerX, float(gear.bottom - 8));
-    const float historyDivider = (state.buttons[HistoryButton].right + keyboard.left) / 2.f;
+    const float historyDivider = (editor().buttons[HistoryButton].right + keyboard.left) / 2.f;
     graphics.DrawLine(&divider, historyDivider, float(gear.top + 8), historyDivider, float(gear.bottom - 8));
     for (int i = SystemSettingsButton; i < ToolCount; ++i) paintTool(i);
-    if (state.visibleSettings >= 0 && !IsRectEmpty(&state.settingsPosition)) {
-        const auto box = ui_button::bounds(state.settingsPosition);
+    if (editor().visibleSettings >= 0 && !IsRectEmpty(&editor().settingsPosition)) {
+        const auto box = ui_button::bounds(editor().settingsPosition);
         for (int spread = shadowSpread; spread > 0; spread -= 2) {
             const float density = 1.0f - float(spread) / shadowSpread;
             SolidBrush shade(Color(BYTE(1 + 5 * density), primary.GetR(), primary.GetG(), primary.GetB()));
@@ -2538,56 +2620,27 @@ inline void paint(HDC dc, RECT client) {
         floating_card::fillRounded(graphics, cardSurface, box.X, box.Y, box.Width, box.Height,
                                    capture_cards::cardRadius);
     }
-    if (state.textInput) {
-        const auto r = state.textBox;
-        constexpr float handleRadius = 4.5f;
-        constexpr float sideInset = 6;
-        const float x = float(r.left) + sideInset, y = float(r.top) + 2;
-        const float w = float(r.right - r.left) - 2 * sideInset, h = float(r.bottom - r.top) - 4;
-        constexpr float diameter = 8;
-        GraphicsPath frame;
-        frame.AddArc(x, y, diameter, diameter, 180, 90);
-        frame.AddArc(x + w - diameter, y, diameter, diameter, 270, 90);
-        frame.AddArc(x + w - diameter, y + h - diameter, diameter, diameter, 0, 90);
-        frame.AddArc(x, y + h - diameter, diameter, diameter, 90, 90);
-        frame.CloseFigure();
-        const auto saved = graphics.Save();
-        graphics.SetSmoothingMode(SmoothingModeHighQuality);
-        graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-        const Color ink = state.draftInk;
-        Pen accent(Color(210, ink.GetR(), ink.GetG(), ink.GetB()), 2.0f);
-        graphics.DrawPath(&accent, &frame);
-        SolidBrush handle(ink);
-        Pen handleEdge(background, 1.5f);
-        const float centerY = y + h / 2;
-        for (float centerX : {x, x + w}) {
-            const RectF dot(centerX - handleRadius, centerY - handleRadius, 2 * handleRadius, 2 * handleRadius);
-            graphics.FillEllipse(&handle, dot);
-            graphics.DrawEllipse(&handleEdge, dot);
-        }
-        graphics.Restore(saved);
-        if (state.textDragPreview) paintTextDragPreview(graphics);
-    }
-    if (state.panelVisible) {
-        auto r = state.panel;
+    paintTextEditor(graphics, background);
+    if (editor().panelVisible) {
+        auto r = editor().panel;
         Color panelBackground;
         panelBackground.SetFromCOLORREF(translation_panel::background);
         SolidBrush surface(panelBackground);
         const auto box = ui_button::bounds(r);
         floating_card::fillRounded(graphics, surface, box.X, box.Y, box.Width, box.Height,
                                    translation_panel::panelRadius);
-        const auto close = ui_button::bounds(state.panelClose);
-        ui_button::paint(graphics, close, {Color(0, 0, 0, 0), primary}, {state.panelCloseHot}, [&](Color ink) {
+        const auto close = ui_button::bounds(editor().panelClose);
+        ui_button::paint(graphics, close, {Color(0, 0, 0, 0), primary}, {editor().panelCloseHot}, [&](Color ink) {
             ui_button::drawCloseIcon(graphics, ink, close.X + close.Width / 2, close.Y + close.Height / 2,
                                      ui_button::iconScale);
         });
-        state.outputScroll.paint(graphics);
+        editor().outputScroll.paint(graphics);
     }
 }
 
 inline int hitTool(POINT p) {
     for (int i = 0; i < ToolCount; ++i)
-        if (PtInRect(&state.buttons[i], p)) return i;
+        if (PtInRect(&editor().buttons[i], p)) return i;
     return -1;
 }
 
@@ -2702,8 +2755,8 @@ inline void syncWindowFrame(HWND window, HWND shadow, SIZE &framedSize, SIZE &sh
 }
 
 inline void syncWindowFrame() {
-    syncWindowFrame(state.window, state.shadow, state.framedSize, state.shadowSize, state.roundedFrame,
-                    state.syncingFrame);
+    syncWindowFrame(editor().window, editor().shadow, editor().framedSize, editor().shadowSize, editor().roundedFrame,
+                    editor().syncingFrame);
 }
 
 inline bool isResizeEdge(WPARAM edge) {
@@ -2717,9 +2770,9 @@ inline LPCWSTR resizeCursor(WPARAM edge) {
 }
 
 inline void resizeWindow(HWND wnd, POINT cursor) {
-    RECT bounds = state.resizeBounds;
-    LONG dx = cursor.x - state.resizeStart.x, dy = cursor.y - state.resizeStart.y;
-    const auto edge = state.resizeEdge;
+    RECT bounds = editor().resizeBounds;
+    LONG dx = cursor.x - editor().resizeStart.x, dy = cursor.y - editor().resizeStart.y;
+    const auto edge = editor().resizeEdge;
     if (edge == HTLEFT || edge == HTTOPLEFT || edge == HTBOTTOMLEFT)
         bounds.left = std::min(bounds.left + dx, bounds.right - minimumWindowWidth);
     if (edge == HTRIGHT || edge == HTTOPRIGHT || edge == HTBOTTOMRIGHT)
@@ -2745,18 +2798,19 @@ inline LRESULT windowHitTest(HWND wnd, POINT screen) {
         if (right) return HTRIGHT;
     }
     ScreenToClient(wnd, &screen);
-    if (screen.y >= 0 && screen.y < state.toolbarBottom && hitTool(screen) < 0) return HTCAPTION;
+    if (screen.y >= 0 && screen.y < editor().toolbarBottom && hitTool(screen) < 0) return HTCAPTION;
     return HTCLIENT;
 }
 
 inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM value) {
+    EditorScope scope(wnd);
     POINT p{GET_X_LPARAM(value), GET_Y_LPARAM(value)};
     if (handlePanModifier(message, key)) return 0;
-    if ((message == WM_MOUSEMOVE || message == WM_LBUTTONUP) && state.dragging && panModifierHeld()) {
-        state.dragging = false;
+    if ((message == WM_MOUSEMOVE || message == WM_LBUTTONUP) && editor().dragging && panModifierHeld()) {
+        editor().dragging = false;
         clearGestureRaster();
-        InvalidateRect(wnd, &state.canvas, FALSE);
-        if (canPan()) beginCanvasPan(state.lastPanPoint);
+        InvalidateRect(wnd, &editor().canvas, FALSE);
+        if (canPan()) beginCanvasPan(editor().lastPanPoint);
         else {
             ReleaseCapture();
             return 0;
@@ -2764,17 +2818,17 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
     }
     switch (message) {
     case WM_ACTIVATE:
-        if (LOWORD(key) == WA_INACTIVE && state.activeSettings >= 0) {
+        if (LOWORD(key) == WA_INACTIVE && editor().activeSettings >= 0) {
             HWND next = reinterpret_cast<HWND>(value);
-            HWND pane = state.settingsPanels[state.activeSettings];
+            HWND pane = editor().settingsPanels[editor().activeSettings];
             COMBOBOXINFO combo{sizeof(combo)};
             const bool comboPopup = GetComboBoxInfo(GetFocus(), &combo) && next == combo.hwndList;
             if (!comboPopup && next != pane && !IsChild(pane, next) && GetWindow(next, GW_OWNER) != wnd)
                 showSettings(-1);
         }
-        if (LOWORD(key) == WA_INACTIVE && (state.panAltDown || state.rawAltKeys)) {
-            state.panAltDown = false;
-            state.rawAltKeys = 0;
+        if (LOWORD(key) == WA_INACTIVE && (editor().panAltDown || editor().rawAltKeys)) {
+            editor().panAltDown = false;
+            editor().rawAltKeys = 0;
             InvalidateRect(wnd, nullptr, FALSE);
         }
         break;
@@ -2793,11 +2847,11 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
     case WM_NCCALCSIZE: return 0;
     case WM_NCHITTEST: return windowHitTest(wnd, p);
     case WM_NCLBUTTONDOWN:
-        if (state.activeSettings >= 0) showSettings(-1);
+        if (editor().activeSettings >= 0) showSettings(-1);
         if (isResizeEdge(key)) {
-            state.resizeEdge = key;
-            state.resizeStart = p;
-            GetWindowRect(wnd, &state.resizeBounds);
+            editor().resizeEdge = key;
+            editor().resizeStart = p;
+            GetWindowRect(wnd, &editor().resizeBounds);
             SetCapture(wnd);
             return 0;
         }
@@ -2814,10 +2868,10 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
     }
     case WM_WINDOWPOSCHANGED: {
         LRESULT result = DefWindowProcW(wnd, message, key, value);
-        if (wnd == state.window) {
+        if (wnd == editor().window) {
             auto change = reinterpret_cast<const WINDOWPOS *>(value);
             constexpr UINT fixedBounds = SWP_NOMOVE | SWP_NOSIZE;
-            if (state.picker != Picker::None && (!IsWindowVisible(wnd) || IsIconic(wnd) ||
+            if (editor().picker != Picker::None && (!IsWindowVisible(wnd) || IsIconic(wnd) ||
                                                 (change->flags & fixedBounds) != fixedBounds))
                 closePicker(false);
             syncWindowFrame();
@@ -2825,7 +2879,7 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         return result;
     }
     case WM_SIZE:
-        if (state.window == wnd && key != SIZE_MINIMIZED) layout();
+        if (editor().window == wnd && key != SIZE_MINIMIZED) layout();
         InvalidateRect(wnd, nullptr, FALSE);
         return 0;
     case WM_TIMER:
@@ -2856,27 +2910,27 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
     }
     case WM_DRAWITEM: {
         const auto &item = *reinterpret_cast<const DRAWITEMSTRUCT *>(value);
-        if (item.hwndItem == state.outputCopy) {
+        if (item.hwndItem == editor().outputCopy) {
             translation_panel::drawCopyButton(item);
             return TRUE;
         }
         break;
     }
     case WM_COMMAND:
-        if (state.outputCopy && reinterpret_cast<HWND>(value) == state.outputCopy &&
-            HIWORD(key) == BN_CLICKED && IsWindowEnabled(state.outputCopy)) {
-            translation_panel::copyBody(state.output);
+        if (editor().outputCopy && reinterpret_cast<HWND>(value) == editor().outputCopy &&
+            HIWORD(key) == BN_CLICKED && IsWindowEnabled(editor().outputCopy)) {
+            translation_panel::copyBody(editor().output);
             return 0;
         }
-        if (HIWORD(key) == EN_CHANGE && state.textInput && reinterpret_cast<HWND>(value) == state.textInput)
+        if (HIWORD(key) == EN_CHANGE && editor().textInput && reinterpret_cast<HWND>(value) == editor().textInput)
             layoutTextInput();
         return 0;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
         HDC dc = reinterpret_cast<HDC>(key);
-        if (state.textInput && reinterpret_cast<HWND>(value) == state.textInput) {
+        if (editor().textInput && reinterpret_cast<HWND>(value) == editor().textInput) {
             if (auto backdrop = textBackdropBrush(dc)) {
-                auto ink = state.draftInk;
+                auto ink = editor().draftInk;
                 SetTextColor(dc, RGB(ink.GetR(), ink.GetG(), ink.GetB()));
                 SetBkMode(dc, TRANSPARENT);
                 SetBrushOrgEx(dc, 0, 0, nullptr);
@@ -2889,8 +2943,8 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case WM_SETCURSOR: {
-        if (state.resizeEdge || isResizeEdge(LOWORD(value))) {
-            SetCursor(LoadCursorW(nullptr, resizeCursor(state.resizeEdge ? state.resizeEdge : LOWORD(value))));
+        if (editor().resizeEdge || isResizeEdge(LOWORD(value))) {
+            SetCursor(LoadCursorW(nullptr, resizeCursor(editor().resizeEdge ? editor().resizeEdge : LOWORD(value))));
             return TRUE;
         }
         if (LOWORD(value) != HTCLIENT) break;
@@ -2899,28 +2953,28 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
         ScreenToClient(wnd, &cursor);
         int i = hitTool(cursor);
         LPCWSTR style = IDC_ARROW;
-        if (state.panning)
+        if (editor().panning)
             style = IDC_SIZEALL;
-        else if ((i >= 0 && enabled(static_cast<Tool>(i))) || (state.panelVisible && PtInRect(&state.panelClose, cursor)) ||
-            (canZoom() && PtInRect(&state.zoomButton, cursor)))
+        else if ((i >= 0 && enabled(static_cast<Tool>(i))) || (editor().panelVisible && PtInRect(&editor().panelClose, cursor)) ||
+            (canZoom() && PtInRect(&editor().zoomButton, cursor)))
             style = IDC_HAND;
-        else if (((!state.crop.active && state.tool == Pan) || panModifierHeld()) && canPan() &&
-                 PtInRect(&state.canvas, cursor))
+        else if (((!editor().crop.active && editor().tool == Pan) || panModifierHeld()) && canPan() &&
+                 PtInRect(&editor().canvas, cursor))
             style = IDC_SIZEALL;
-        else if (state.crop.active)
-            style = cropCursor(state.crop.edges ? state.crop.edges : cropHit(cursor));
-        else if (state.movingShape != noShape || shapeAt(cursor) != noShape)
+        else if (editor().crop.active)
+            style = cropCursor(editor().crop.edges ? editor().crop.edges : cropHit(cursor));
+        else if (editor().movingShape != noShape || shapeAt(cursor) != noShape)
             style = IDC_SIZEALL;
-        else if (state.draggingText ||
-                 (state.textInput && reinterpret_cast<HWND>(key) == wnd && PtInRect(&state.textBox, cursor)) ||
-                 (!state.textInput && textAnnotationAt(cursor) != noTextAnnotation))
+        else if (editor().draggingText ||
+                 (editor().textInput && reinterpret_cast<HWND>(key) == wnd && PtInRect(&editor().textBox, cursor)) ||
+                 (!editor().textInput && textAnnotationAt(cursor) != noTextAnnotation))
             style = IDC_SIZEALL;
-        else if (hitsCanvasImage(cursor) || (state.dragging && state.tool == Highlighter))
-            style = (state.tool == Text || state.tool == Highlighter) ? IDC_IBEAM : IDC_CROSS;
-        if (style == IDC_IBEAM && state.tool == Highlighter) {
-            if (!state.highlightCursor) state.highlightCursor = createHighlightCursor();
-            if (state.highlightCursor) {
-                SetCursor(state.highlightCursor);
+        else if (hitsCanvasImage(cursor) || (editor().dragging && editor().tool == Highlighter))
+            style = (editor().tool == Text || editor().tool == Highlighter) ? IDC_IBEAM : IDC_CROSS;
+        if (style == IDC_IBEAM && editor().tool == Highlighter) {
+            if (!editor().highlightCursor) editor().highlightCursor = createHighlightCursor();
+            if (editor().highlightCursor) {
+                SetCursor(editor().highlightCursor);
                 return TRUE;
             }
         }
@@ -2930,366 +2984,366 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
     case WM_MOUSEWHEEL: {
         const LPARAM screenCoordinates = value;
         ScreenToClient(wnd, &p);
-        if (state.activeSettings == ScreenshotHistory && PtInRect(&state.settingsPosition, p))
-            return SendMessageW(state.settingsPanels[ScreenshotHistory], WM_MOUSEWHEEL, key, screenCoordinates);
-        if (state.panelVisible && PtInRect(&state.panel, p))
-            return SendMessageW(state.output, WM_MOUSEWHEEL, key, screenCoordinates);
-        if (!canZoom() || !PtInRect(&state.canvas, p)) break;
-        state.zoomWheelDelta += GET_WHEEL_DELTA_WPARAM(key);
-        const int steps = state.zoomWheelDelta / WHEEL_DELTA;
-        state.zoomWheelDelta %= WHEEL_DELTA;
+        if (editor().activeSettings == ScreenshotHistory && PtInRect(&editor().settingsPosition, p))
+            return SendMessageW(editor().settingsPanels[ScreenshotHistory], WM_MOUSEWHEEL, key, screenCoordinates);
+        if (editor().panelVisible && PtInRect(&editor().panel, p))
+            return SendMessageW(editor().output, WM_MOUSEWHEEL, key, screenCoordinates);
+        if (!canZoom() || !PtInRect(&editor().canvas, p)) break;
+        editor().zoomWheelDelta += GET_WHEEL_DELTA_WPARAM(key);
+        const int steps = editor().zoomWheelDelta / WHEEL_DELTA;
+        editor().zoomWheelDelta %= WHEEL_DELTA;
         if (steps) {
-            const double scale = std::clamp(state.viewScale * std::pow(1.2, steps), 0.01, 4.0);
-            if (scale != state.viewScale) setZoom(scale, &p);
+            const double scale = std::clamp(editor().viewScale * std::pow(1.2, steps), 0.01, 4.0);
+            if (scale != editor().viewScale) setZoom(scale, &p);
         }
         return 0;
     }
     case WM_MOUSEMOVE:
-        if (state.crop.edges) {
+        if (editor().crop.edges) {
             moveCrop(p);
             return 0;
         }
-        if (state.panning) {
+        if (editor().panning) {
             moveCanvasPan(p);
             return 0;
         }
-        if (state.movingShape != noShape) {
+        if (editor().movingShape != noShape) {
             moveShape(p);
             return 0;
         }
-        if (state.outputScroll.drag(p.y)) return 0;
-        if (state.draggingText) {
-            if (!state.textDragMoved &&
-                std::max(std::abs(p.x - state.textPress.x), std::abs(p.y - state.textPress.y)) < 3) return 0;
-            state.textDragMoved = true;
-            state.textAnchor = imagePoint({p.x - state.textDragOffset.x, p.y - state.textDragOffset.y});
-            if (state.movingText != noTextAnnotation) InvalidateRect(wnd, &state.view, FALSE);
-            else if (state.textInput) {
-                if (!state.textDragPreview) {
-                    state.textDragPreview = true;
-                    ShowWindow(state.textInput, SW_HIDE);
-                    InvalidateRect(wnd, &state.textBox, FALSE);
+        if (editor().outputScroll.drag(p.y)) return 0;
+        if (editor().draggingText) {
+            if (!editor().textDragMoved &&
+                std::max(std::abs(p.x - editor().textPress.x), std::abs(p.y - editor().textPress.y)) < 3) return 0;
+            editor().textDragMoved = true;
+            editor().textAnchor = imagePoint({p.x - editor().textDragOffset.x, p.y - editor().textDragOffset.y});
+            if (editor().movingText != noTextAnnotation) InvalidateRect(wnd, &editor().view, FALSE);
+            else if (editor().textInput) {
+                if (!editor().textDragPreview) {
+                    editor().textDragPreview = true;
+                    ShowWindow(editor().textInput, SW_HIDE);
+                    InvalidateRect(wnd, &editor().textBox, FALSE);
                 }
-                placeTextBox(state.textBox.right - state.textBox.left, state.textBox.bottom - state.textBox.top);
+                placeTextBox(editor().textBox.right - editor().textBox.left, editor().textBox.bottom - editor().textBox.top);
             }
-        } else if (state.resizeEdge) {
+        } else if (editor().resizeEdge) {
             POINT cursor{};
             if (GetCursorPos(&cursor)) resizeWindow(wnd, cursor);
             return 0;
-        } else if (state.dragging) {
-            state.lastPanPoint = p;
+        } else if (editor().dragging) {
+            editor().lastPanPoint = p;
             POINT next = imagePoint(p);
-            if (state.tool == Highlighter) next.y = state.anchor.y;
-            if (state.tool == Mosaic) addMosaic(state.current, next);
-            if (state.tool == Freehand) extendBrush(next);
-            state.current = next;
-            InvalidateRect(wnd, &state.view, FALSE);
+            if (editor().tool == Highlighter) next.y = editor().anchor.y;
+            if (editor().tool == Mosaic) addMosaic(editor().current, next);
+            if (editor().tool == Freehand) extendBrush(next);
+            editor().current = next;
+            InvalidateRect(wnd, &editor().view, FALSE);
         } else {
-            const bool zoomHot = canZoom() && PtInRect(&state.zoomButton, p);
-            const bool closeHot = state.panelVisible && PtInRect(&state.panelClose, p);
+            const bool zoomHot = canZoom() && PtInRect(&editor().zoomButton, p);
+            const bool closeHot = editor().panelVisible && PtInRect(&editor().panelClose, p);
             int i = hitTool(p);
-            if (state.zoomHot != zoomHot || state.panelCloseHot != closeHot || i != state.hovered) {
+            if (editor().zoomHot != zoomHot || editor().panelCloseHot != closeHot || i != editor().hovered) {
                 TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, wnd};
                 TrackMouseEvent(&event);
             }
-            if (state.panelCloseHot != closeHot) {
-                state.panelCloseHot = closeHot;
-                InvalidateRect(wnd, &state.panelClose, FALSE);
+            if (editor().panelCloseHot != closeHot) {
+                editor().panelCloseHot = closeHot;
+                InvalidateRect(wnd, &editor().panelClose, FALSE);
             }
-            if (state.zoomHot != zoomHot) {
-                state.zoomHot = zoomHot;
-                InvalidateRect(wnd, &state.zoomButton, FALSE);
+            if (editor().zoomHot != zoomHot) {
+                editor().zoomHot = zoomHot;
+                InvalidateRect(wnd, &editor().zoomButton, FALSE);
             }
-            if (i != state.hovered) {
-                if (state.hovered >= 0) InvalidateRect(wnd, &state.buttons[state.hovered], FALSE);
-                if (i >= 0) InvalidateRect(wnd, &state.buttons[i], FALSE);
-                state.hovered = i;
+            if (i != editor().hovered) {
+                if (editor().hovered >= 0) InvalidateRect(wnd, &editor().buttons[editor().hovered], FALSE);
+                if (i >= 0) InvalidateRect(wnd, &editor().buttons[i], FALSE);
+                editor().hovered = i;
             }
         }
         return 0;
     case WM_MOUSELEAVE:
-        if (state.panelCloseHot) {
-            state.panelCloseHot = false;
-            InvalidateRect(wnd, &state.panelClose, FALSE);
+        if (editor().panelCloseHot) {
+            editor().panelCloseHot = false;
+            InvalidateRect(wnd, &editor().panelClose, FALSE);
         }
-        if (state.zoomHot) {
-            state.zoomHot = false;
-            InvalidateRect(wnd, &state.zoomButton, FALSE);
+        if (editor().zoomHot) {
+            editor().zoomHot = false;
+            InvalidateRect(wnd, &editor().zoomButton, FALSE);
         }
-        if (state.hovered >= 0) {
-            state.hovered = -1;
+        if (editor().hovered >= 0) {
+            editor().hovered = -1;
             InvalidateRect(wnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONDOWN: {
         const int i = hitTool(p);
         if (i >= SystemSettingsButton) {
-            state.pressed = i;
+            editor().pressed = i;
             SetCapture(wnd);
-            InvalidateRect(wnd, &state.buttons[i], FALSE);
+            InvalidateRect(wnd, &editor().buttons[i], FALSE);
             return 0;
         }
-        if (state.activeSettings >= 0) {
+        if (editor().activeSettings >= 0) {
             showSettings(-1);
             return 0;
         }
-        if (state.panelVisible && state.outputScroll.press(wnd, p)) return 0;
-        if (canZoom() && PtInRect(&state.zoomButton, p)) {
-            state.zoomPressed = true;
+        if (editor().panelVisible && editor().outputScroll.press(wnd, p)) return 0;
+        if (canZoom() && PtInRect(&editor().zoomButton, p)) {
+            editor().zoomPressed = true;
             SetCapture(wnd);
-            InvalidateRect(wnd, &state.zoomButton, FALSE);
+            InvalidateRect(wnd, &editor().zoomButton, FALSE);
             return 0;
         }
-        if (((!state.crop.active && state.tool == Pan) || panModifierHeld()) && PtInRect(&state.canvas, p)) {
+        if (((!editor().crop.active && editor().tool == Pan) || panModifierHeld()) && PtInRect(&editor().canvas, p)) {
             if (canPan()) beginCanvasPan(p);
             return 0;
         }
-        if (state.textInput && PtInRect(&state.textBox, p)) {
-            beginTextDrag(p, state.textAnchor);
+        if (editor().textInput && PtInRect(&editor().textBox, p)) {
+            beginTextDrag(p, editor().textAnchor);
             return 0;
         }
         SetFocus(wnd);
-        if (state.textInput && i < 0) {
+        if (editor().textInput && i < 0) {
             finishTextInput(true);
-            if (state.panelVisible && PtInRect(&state.panelClose, p)) hidePanel();
+            if (editor().panelVisible && PtInRect(&editor().panelClose, p)) hidePanel();
             if (textAnnotationAt(p) == noTextAnnotation) return 0;
         }
         if (i >= 0) {
             if (enabled(static_cast<Tool>(i))) {
-                state.pressed = i;
+                editor().pressed = i;
                 SetCapture(wnd);
-                InvalidateRect(wnd, &state.buttons[i], FALSE);
+                InvalidateRect(wnd, &editor().buttons[i], FALSE);
             }
         }
-        else if (state.panelVisible && PtInRect(&state.panelClose, p)) hidePanel();
-        else if (state.crop.active) {
+        else if (editor().panelVisible && PtInRect(&editor().panelClose, p)) hidePanel();
+        else if (editor().crop.active) {
             const int edges = cropHit(p);
             if (edges != CropNone) {
-                state.crop.edges = edges;
-                state.crop.dragStart = state.crop.bounds;
-                state.crop.origin = p;
+                editor().crop.edges = edges;
+                editor().crop.dragStart = editor().crop.bounds;
+                editor().crop.origin = p;
                 SetCapture(wnd);
             }
         }
-        else if (state.image && hitsCanvasImage(p)) {
+        else if (editor().image && hitsCanvasImage(p)) {
             POINT image = imagePoint(p);
             const size_t selectedShape = shapeAt(p);
             if (selectedShape != noShape) {
-                state.movingShape = selectedShape;
-                state.shapeGrab = image;
-                state.shapeDelta = {};
+                editor().movingShape = selectedShape;
+                editor().shapeGrab = image;
+                editor().shapeDelta = {};
                 SetCapture(wnd);
                 return 0;
             }
-            if (state.tool == Text) {
-                state.movingText = textAnnotationAt(p);
-                if (state.movingText == noTextAnnotation) insertText(image);
-                else beginTextDrag(p, state.annotations[state.movingText].position);
+            if (editor().tool == Text) {
+                editor().movingText = textAnnotationAt(p);
+                if (editor().movingText == noTextAnnotation) insertText(image);
+                else beginTextDrag(p, editor().annotations[editor().movingText].position);
             }
             else {
-                state.anchor = state.current = image;
-                state.lastPanPoint = p;
-                state.cells.clear();
-                state.cellIds.clear();
-                state.brushPath.clear();
-                state.dragging = true;
+                editor().anchor = editor().current = image;
+                editor().lastPanPoint = p;
+                editor().cells.clear();
+                editor().cellIds.clear();
+                editor().brushPath.clear();
+                editor().dragging = true;
                 SetCapture(wnd);
-                if (state.tool == Mosaic) addMosaic(image, image);
-                if (state.tool == Freehand) extendBrush(image);
-                InvalidateRect(wnd, &state.view, FALSE);
+                if (editor().tool == Mosaic) addMosaic(image, image);
+                if (editor().tool == Freehand) extendBrush(image);
+                InvalidateRect(wnd, &editor().view, FALSE);
             }
         }
         return 0;
     }
     case WM_RBUTTONDOWN:
-        if (state.activeSettings >= 0) {
+        if (editor().activeSettings >= 0) {
             showSettings(-1);
             return 0;
         }
         break;
     case WM_LBUTTONUP:
-        if (state.crop.edges) {
+        if (editor().crop.edges) {
             moveCrop(p);
-            state.crop.edges = CropNone;
+            editor().crop.edges = CropNone;
             ReleaseCapture();
             return 0;
         }
-        if (state.panning) {
+        if (editor().panning) {
             moveCanvasPan(p);
             endCanvasPan();
             ReleaseCapture();
             restoreTextControlAfterDrag();
-            if (state.textInput) SetFocus(state.textInput);
+            if (editor().textInput) SetFocus(editor().textInput);
             return 0;
         }
-        if (state.movingShape != noShape) {
+        if (editor().movingShape != noShape) {
             moveShape(p);
             finishShapeMove();
-            state.movingShape = noShape;
-            state.shapeDelta = {};
+            editor().movingShape = noShape;
+            editor().shapeDelta = {};
             ReleaseCapture();
             invalidateEdit();
             return 0;
         }
-        if (state.outputScroll.grabOffset >= 0) {
+        if (editor().outputScroll.grabOffset >= 0) {
             ReleaseCapture();
             return 0;
         }
-        if (state.zoomPressed) {
-            state.zoomPressed = false;
+        if (editor().zoomPressed) {
+            editor().zoomPressed = false;
             ReleaseCapture();
-            if (PtInRect(&state.zoomButton, p)) {
-                state.zoomWheelDelta = 0;
+            if (PtInRect(&editor().zoomButton, p)) {
+                editor().zoomWheelDelta = 0;
                 setZoom(1.0);
             } else {
-                InvalidateRect(wnd, &state.zoomButton, FALSE);
+                InvalidateRect(wnd, &editor().zoomButton, FALSE);
             }
             return 0;
         }
-        if (state.draggingText) {
+        if (editor().draggingText) {
             size_t reopen = noTextAnnotation;
-            if (state.movingText != noTextAnnotation) {
-                auto index = state.movingText;
-                auto &text = state.annotations[index];
-                if (!state.textDragMoved) reopen = index;
-                else if ((text.position.x != state.textAnchor.x || text.position.y != state.textAnchor.y) &&
-                    recordEdit({}, index)) text.position = state.textAnchor;
-                state.movingText = noTextAnnotation;
+            if (editor().movingText != noTextAnnotation) {
+                auto index = editor().movingText;
+                auto &text = editor().annotations[index];
+                if (!editor().textDragMoved) reopen = index;
+                else if ((text.position.x != editor().textAnchor.x || text.position.y != editor().textAnchor.y) &&
+                    recordEdit({}, index)) text.position = editor().textAnchor;
+                editor().movingText = noTextAnnotation;
                 invalidateEdit();
             }
-            state.draggingText = false;
+            editor().draggingText = false;
             ReleaseCapture();
             restoreTextControlAfterDrag();
-            if (reopen != noTextAnnotation) insertText(state.annotations[reopen].position, reopen);
-            else if (state.textInput) {
-                SetFocus(state.textInput);
-                if (!state.textDragMoved) {
-                    MapWindowPoints(wnd, state.textInput, &p, 1);
+            if (reopen != noTextAnnotation) insertText(editor().annotations[reopen].position, reopen);
+            else if (editor().textInput) {
+                SetFocus(editor().textInput);
+                if (!editor().textDragMoved) {
+                    MapWindowPoints(wnd, editor().textInput, &p, 1);
                     RECT input{};
-                    GetClientRect(state.textInput, &input);
+                    GetClientRect(editor().textInput, &input);
                     if (PtInRect(&input, p)) {
-                        const int caret = LOWORD(SendMessageW(state.textInput, EM_CHARFROMPOS, 0,
+                        const int caret = LOWORD(SendMessageW(editor().textInput, EM_CHARFROMPOS, 0,
                                                               MAKELPARAM(p.x, p.y)));
-                        SendMessageW(state.textInput, EM_SETSEL, caret, caret);
+                        SendMessageW(editor().textInput, EM_SETSEL, caret, caret);
                     }
                 }
             }
             return 0;
         }
-        if (state.resizeEdge) {
-            state.resizeEdge = 0;
+        if (editor().resizeEdge) {
+            editor().resizeEdge = 0;
             ReleaseCapture();
             return 0;
         }
-        if (state.pressed >= 0) {
-            int pressed = state.pressed;
-            state.pressed = -1;
+        if (editor().pressed >= 0) {
+            int pressed = editor().pressed;
+            editor().pressed = -1;
             ReleaseCapture();
-            InvalidateRect(wnd, &state.buttons[pressed], FALSE);
+            InvalidateRect(wnd, &editor().buttons[pressed], FALSE);
             if (pressed == hitTool(p)) activate(static_cast<Tool>(pressed));
             return 0;
         }
-        if (state.dragging) {
+        if (editor().dragging) {
             POINT end = imagePoint(p);
-            if (state.tool == Highlighter) end.y = state.anchor.y;
-            if (state.tool == Mosaic) addMosaic(state.current, end);
-            if (state.tool == Freehand) extendBrush(end);
-            state.current = end;
-            if (shapeTool(state.tool)) {
+            if (editor().tool == Highlighter) end.y = editor().anchor.y;
+            if (editor().tool == Mosaic) addMosaic(editor().current, end);
+            if (editor().tool == Freehand) extendBrush(end);
+            editor().current = end;
+            if (shapeTool(editor().tool)) {
                 addShape(currentShape());
-                state.dragging = false;
+                editor().dragging = false;
                 ReleaseCapture();
                 invalidateEdit();
                 return 0;
             }
-            const bool recorded = (state.tool != Highlighter || updateGestureRaster()) && recordEdit(gestureBounds());
+            const bool recorded = (editor().tool != Highlighter || updateGestureRaster()) && recordEdit(gestureBounds());
             if (recorded && updateGestureRaster()) {
-                state.image.swap(state.gestureRaster);
+                editor().image.swap(editor().gestureRaster);
             } else if (recorded) {
-                Graphics graphics(state.image.get());
+                Graphics graphics(editor().image.get());
                 drawGesture(graphics);
             }
             clearGestureRaster();
-            state.dragging = false;
+            editor().dragging = false;
             ReleaseCapture();
             invalidateEdit();
         }
         return 0;
     case WM_CAPTURECHANGED:
-        state.crop.edges = CropNone;
-        if (state.movingShape != noShape) {
-            state.movingShape = noShape;
-            state.shapeDelta = {};
-            InvalidateRect(wnd, &state.canvas, FALSE);
+        editor().crop.edges = CropNone;
+        if (editor().movingShape != noShape) {
+            editor().movingShape = noShape;
+            editor().shapeDelta = {};
+            InvalidateRect(wnd, &editor().canvas, FALSE);
         }
         endCanvasPan();
-        state.outputScroll.grabOffset = -1;
-        if (state.zoomPressed) {
-            state.zoomPressed = false;
-            InvalidateRect(wnd, &state.zoomButton, FALSE);
+        editor().outputScroll.grabOffset = -1;
+        if (editor().zoomPressed) {
+            editor().zoomPressed = false;
+            InvalidateRect(wnd, &editor().zoomButton, FALSE);
         }
-        if (state.movingText != noTextAnnotation) {
-            state.movingText = noTextAnnotation;
-            InvalidateRect(wnd, &state.view, FALSE);
+        if (editor().movingText != noTextAnnotation) {
+            editor().movingText = noTextAnnotation;
+            InvalidateRect(wnd, &editor().view, FALSE);
         }
-        state.draggingText = false;
+        editor().draggingText = false;
         restoreTextControlAfterDrag();
-        state.resizeEdge = 0;
-        if (state.pressed >= 0) {
-            InvalidateRect(wnd, &state.buttons[state.pressed], FALSE);
-            state.pressed = -1;
+        editor().resizeEdge = 0;
+        if (editor().pressed >= 0) {
+            InvalidateRect(wnd, &editor().buttons[editor().pressed], FALSE);
+            editor().pressed = -1;
         }
-        if (state.dragging) {
-            state.dragging = false;
+        if (editor().dragging) {
+            editor().dragging = false;
             clearGestureRaster();
-            InvalidateRect(wnd, &state.view, FALSE);
+            InvalidateRect(wnd, &editor().view, FALSE);
         }
         return 0;
     case WM_KEYDOWN:
-        if (key == VK_ESCAPE && state.panning) ReleaseCapture();
-        else if (key == VK_ESCAPE && state.crop.active) finishCrop(false);
-        else if (key == VK_RETURN && state.crop.active) activate(CropApply);
-        else if (key == VK_ESCAPE && state.textInput) finishTextInput(false);
-        else if (key == VK_ESCAPE && state.resizeEdge) {
-            RECT r = state.resizeBounds;
+        if (key == VK_ESCAPE && editor().panning) ReleaseCapture();
+        else if (key == VK_ESCAPE && editor().crop.active) finishCrop(false);
+        else if (key == VK_RETURN && editor().crop.active) activate(CropApply);
+        else if (key == VK_ESCAPE && editor().textInput) finishTextInput(false);
+        else if (key == VK_ESCAPE && editor().resizeEdge) {
+            RECT r = editor().resizeBounds;
             SetWindowPos(wnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             ReleaseCapture();
         } else if (key == VK_ESCAPE &&
-                   (state.dragging || state.draggingText || state.movingShape != noShape || state.pressed >= 0))
+                   (editor().dragging || editor().draggingText || editor().movingShape != noShape || editor().pressed >= 0))
             ReleaseCapture();
-        else if (key == VK_ESCAPE && state.panelVisible) hidePanel();
-        else if (key == VK_ESCAPE && state.activeSettings >= 0) showSettings(-1);
+        else if (key == VK_ESCAPE && editor().panelVisible) hidePanel();
+        else if (key == VK_ESCAPE && editor().activeSettings >= 0) showSettings(-1);
         else if (key == 'S' && GetKeyState(VK_CONTROL) < 0) activate(Save);
         else if (key == 'O' && GetKeyState(VK_CONTROL) < 0) activate(Import);
         return 0;
     case finishedText: {
-        if (!state.worker.joinable()) return 0;
-        state.worker.join();
-        bool accepted = WaitForSingleObject(state.cancel.h, 0) == WAIT_TIMEOUT;
-        state.cancel.close();
+        if (!editor().worker.joinable()) return 0;
+        editor().worker.join();
+        bool accepted = WaitForSingleObject(editor().cancel.h, 0) == WAIT_TIMEOUT;
+        editor().cancel.close();
         std::wstring result;
         {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            result.swap(state.outputText);
+            std::lock_guard<std::mutex> lock(editor().mutex);
+            result.swap(editor().outputText);
         }
-        if (state.panelVisible && accepted) {
-            if (state.outputIsTranslation) translation_panel::removeTranslationHeading(result);
+        if (editor().panelVisible && accepted) {
+            if (editor().outputIsTranslation) translation_panel::removeTranslationHeading(result);
             std::wstring lines;
             for (size_t i = 0; i < result.size(); ++i) {
                 if (result[i] == L'\n' && (i == 0 || result[i - 1] != L'\r')) lines += L'\r';
                 lines += result[i];
             }
-            SetWindowTextW(state.output, lines.empty() ? app_language::tr(L"Could not get recognition results.") : lines.c_str());
-            EnableWindow(state.outputCopy, !lines.empty());
+            SetWindowTextW(editor().output, lines.empty() ? app_language::tr(L"Could not get recognition results.") : lines.c_str());
+            EnableWindow(editor().outputCopy, !lines.empty());
         }
         InvalidateRect(wnd, nullptr, FALSE);
         return 0;
     }
     case WM_CLOSE:
         if (allowReplace()) {
-            if (state.activeSettings >= 0) showSettings(-1);
-            state.hooks.newDocument();
+            if (editor().activeSettings >= 0) showSettings(-1);
+            editor().hooks.newDocument();
             replace({});
             ShowWindow(wnd, SW_HIDE);
         }
@@ -3299,7 +3353,7 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT message, WPARAM key, LPARAM val
 }
 
 inline bool create(HINSTANCE app, Hooks hooks) {
-    state.hooks = hooks;
+    editor().hooks = hooks;
     InitCommonControls();
     WNDCLASSW wc{};
     wc.style = CS_DBLCLKS;
@@ -3318,45 +3372,45 @@ inline bool create(HINSTANCE app, Hooks hooks) {
         area = monitor.rcWork;
     constexpr int w = minimumWindowWidth;
     int h = std::min(700L, area.bottom - area.top);
-    state.window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, app_language::tr(L"VeilShot · Workbench"), style,
+    editor().window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, app_language::tr(L"VeilShot · Workbench"), style,
                                    area.left + std::max(0L, area.right - area.left - w) / 2,
                                    area.top + (area.bottom - area.top - h) / 2,
                                    w, h, nullptr, nullptr, app, nullptr);
-    if (!state.window) return false;
-    toast::applicationWindow = state.window;
-    state.rawKeyboardRegistered = setRawKeyboardTarget(state.window);
+    if (!editor().window) return false;
+    toast::applicationWindow = editor().window;
+    editor().rawKeyboardRegistered = setRawKeyboardTarget(editor().window);
     const DWMNCRENDERINGPOLICY noSystemFrame = DWMNCRP_DISABLED;
-    DwmSetWindowAttribute(state.window, DWMWA_NCRENDERING_POLICY, &noSystemFrame, sizeof(noSystemFrame));
-    state.shadow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+    DwmSetWindowAttribute(editor().window, DWMWA_NCRENDERING_POLICY, &noSystemFrame, sizeof(noSystemFrame));
+    editor().shadow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                                   L"STATIC", nullptr, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, app, nullptr);
-    state.outputFont = translation_panel::createBodyFont();
-    state.output = translation_panel::createBody(state.window, app, state.outputFont);
-    state.outputCopy = translation_panel::createCopyButton(state.window, app);
-    ShowWindow(state.outputCopy, SW_HIDE);
-    if (!state.output || !state.outputCopy || !state.outputScroll.attach(state.output, state.outputFont, &state.panel)) return false;
+    editor().outputFont = translation_panel::createBodyFont();
+    editor().output = translation_panel::createBody(editor().window, app, editor().outputFont);
+    editor().outputCopy = translation_panel::createCopyButton(editor().window, app);
+    ShowWindow(editor().outputCopy, SW_HIDE);
+    if (!editor().output || !editor().outputCopy || !editor().outputScroll.attach(editor().output, editor().outputFont, &editor().panel)) return false;
     WNDCLASSW pickerClass{};
     pickerClass.hInstance = app;
     pickerClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     pickerClass.lpszClassName = L"VeilShotWorkbenchPicker";
     pickerClass.lpfnWndProc = pickerProc;
     if (!RegisterClassW(&pickerClass)) return false;
-    state.pickerWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, pickerClass.lpszClassName,
+    editor().pickerWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, pickerClass.lpszClassName,
                                           app_language::tr(L"VeilShot Options"), WS_POPUP, 0, 0, 0, 0,
-                                          state.window, nullptr, app, nullptr);
-    if (!state.pickerWindow) return false;
-    state.logo = static_cast<HICON>(LoadImageW(app, MAKEINTRESOURCEW(100), IMAGE_ICON, 24, 24, LR_SHARED));
-    state.tooltip = CreateWindowExW(WS_EX_TOOLWINDOW, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
-                                    0, 0, 0, 0, state.window, nullptr, app, nullptr);
+                                          editor().window, nullptr, app, nullptr);
+    if (!editor().pickerWindow) return false;
+    editor().logo = static_cast<HICON>(LoadImageW(app, MAKEINTRESOURCEW(100), IMAGE_ICON, 24, 24, LR_SHARED));
+    editor().tooltip = CreateWindowExW(WS_EX_TOOLWINDOW, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
+                                    0, 0, 0, 0, editor().window, nullptr, app, nullptr);
     layout();
-    if (state.tooltip) {
+    if (editor().tooltip) {
         for (UINT_PTR i = 0; i < ToolCount; ++i) {
             TOOLINFOW tip{sizeof(tip)};
             tip.uFlags = TTF_SUBCLASS;
-            tip.hwnd = state.window;
+            tip.hwnd = editor().window;
             tip.uId = i + 1;
-            tip.rect = state.buttons[i];
+            tip.rect = editor().buttons[i];
             tip.lpszText = const_cast<wchar_t *>(app_language::tr(labels[i]));
-            SendMessageW(state.tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+            SendMessageW(editor().tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
         }
 
     }
@@ -3364,43 +3418,43 @@ inline bool create(HINSTANCE app, Hooks hooks) {
 }
 
 inline void shutdown() {
-    if (state.rawKeyboardRegistered) {
+    if (editor().rawKeyboardRegistered) {
         setRawKeyboardTarget(nullptr);
-        state.rawKeyboardRegistered = false;
+        editor().rawKeyboardRegistered = false;
     }
-    state.rawAltKeys = 0;
+    editor().rawAltKeys = 0;
     finishTextInput(false);
-    state.annotations.clear();
-    state.shapes.clear();
-    state.movingShape = noShape;
-    state.undo.clear();
-    state.redo.clear();
+    editor().annotations.clear();
+    editor().shapes.clear();
+    editor().movingShape = noShape;
+    editor().undo.clear();
+    editor().redo.clear();
     closePicker(false);
-    if (state.cancel.h) SetEvent(state.cancel.h);
-    if (state.worker.joinable()) state.worker.join();
-    state.cancel.close();
+    if (editor().cancel.h) SetEvent(editor().cancel.h);
+    if (editor().worker.joinable()) editor().worker.join();
+    editor().cancel.close();
     clearGestureRaster();
-    state.crop = {};
-    state.image.reset();
-    state.originalImage.reset();
-    state.preview.reset();
-    if (state.window) DestroyWindow(state.window);
-    if (state.highlightCursor) {
-        if (GetCursor() == state.highlightCursor) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        DestroyIcon(state.highlightCursor);
-        state.highlightCursor = nullptr;
+    editor().crop = {};
+    editor().image.reset();
+    editor().originalImage.reset();
+    editor().preview.reset();
+    if (editor().window) DestroyWindow(editor().window);
+    if (editor().highlightCursor) {
+        if (GetCursor() == editor().highlightCursor) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        DestroyIcon(editor().highlightCursor);
+        editor().highlightCursor = nullptr;
     }
     toast::applicationWindow = nullptr;
-    if (state.outputFont) DeleteObject(state.outputFont);
-    state.outputFont = nullptr;
-    if (state.shadow) DestroyWindow(state.shadow);
-    state.window = nullptr;
-    state.shadow = nullptr;
-    state.pickerWindow = nullptr;
-    state.activeSettings = state.visibleSettings = -1;
-    state.settingsSlideStart = 0;
+    if (editor().outputFont) DeleteObject(editor().outputFont);
+    editor().outputFont = nullptr;
+    if (editor().shadow) DestroyWindow(editor().shadow);
+    editor().window = nullptr;
+    editor().shadow = nullptr;
+    editor().pickerWindow = nullptr;
+    editor().activeSettings = editor().visibleSettings = -1;
+    editor().settingsSlideStart = 0;
     for (int i = 0; i < SettingsSectionCount; ++i) {
-        state.settingsPanels[i] = nullptr;
+        editor().settingsPanels[i] = nullptr;
     }
 }
 }

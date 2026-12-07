@@ -28,9 +28,11 @@ struct Card {
     POINT screenDragOrigin{};
     RECT layout{};
     Motion motion{};
+    RECT entryOrigin{};
     ULONGLONG motionStart{};
     std::unique_ptr<Gdiplus::Bitmap> dockPreview;
     RECT flightBounds{};
+    bool incomingToDock{};
     ~Card() { if (image) GlobalFree(image); }
 };
 
@@ -49,6 +51,7 @@ inline constexpr int cardRadius = 10;
 inline constexpr UINT_PTR motionTimer = 1;
 inline constexpr UINT_PTR feedbackTimer = 2;
 inline constexpr UINT_PTR pinDragTimer = 3;
+inline constexpr UINT_PTR incomingDockTimer = 4;
 inline constexpr int feedbackPulseMs = 260;
 inline constexpr int feedbackHoldMs = 1150;
 inline constexpr int enterMs = 340;
@@ -261,25 +264,33 @@ inline void place(Card &card, bool raise = true) {
     RECT r = card.layout;
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
-    int x = r.left;
+    int x = r.left, y = r.top;
     RECT area = workArea(card.monitor);
     bool moving = card.motion != Motion::None;
     if (moving) {
         int duration = card.motion == Motion::Entering ? enterMs : leaveMs;
         double t = std::min(1.0, double(GetTickCount64() - card.motionStart) / duration);
         double progress = motionProgress(card.motion, t);
-        int distance = card.pinned && card.manuallyPositioned
-                           ? std::max(w, int(area.right - r.left)) + shadowMargin
-                           : w + margin + shadowMargin;
-        int offset = int(std::lround(distance * (card.motion == Motion::Entering ? 1.0 - progress : progress)));
-        x += card.pinned ? offset : -offset;
+        if (card.motion == Motion::Entering && !IsRectEmpty(&card.entryOrigin)) {
+            const auto &origin = card.entryOrigin;
+            const int startX = (origin.left + origin.right - w) / 2;
+            const int startY = (origin.top + origin.bottom - h) / 2;
+            x += int(std::lround((startX - x) * (1.0 - progress)));
+            y += int(std::lround((startY - y) * (1.0 - progress)));
+        } else {
+            int distance = card.pinned && card.manuallyPositioned
+                               ? std::max(w, int(area.right - r.left)) + shadowMargin
+                               : w + margin + shadowMargin;
+            int offset = int(std::lround(distance * (card.motion == Motion::Entering ? 1.0 - progress : progress)));
+            x += card.pinned ? offset : -offset;
+        }
     }
     if (card.renderedSize.cx != w || card.renderedSize.cy != h) {
-        POINT destination{x, r.top};
+        POINT destination{x, y};
         render(card, nullptr, {0, 0, w, h}, &destination);
     }
-    updateShadow(card, x, r.top, w, h, raise);
-    SetWindowPos(card.window, HWND_TOPMOST, x, r.top, 0, 0,
+    updateShadow(card, x, y, w, h, raise);
+    SetWindowPos(card.window, HWND_TOPMOST, x, y, 0, 0,
                  SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | (raise ? 0 : SWP_NOZORDER));
     clipAtScreenEdge(card.window, w, h, moving && !card.pinned ? area.left - x : 0,
                      moving && card.pinned ? area.right - x : w);
@@ -369,7 +380,7 @@ inline void arrange(HMONITOR monitor, bool prepareExpansion = false, int scrollS
         if (dock && dock->collapsed && !prepareExpansion) {
             for (auto card : left) {
                 card->layout = {};
-                hideCard(*card);
+                if (!card->incomingToDock) hideCard(*card);
             }
         } else {
             column(left, false, maximumOffset - offset);
@@ -518,23 +529,25 @@ inline void pin(Card &card) {
     InvalidateRect(card.window, nullptr, FALSE);
 }
 
-inline bool copy(const Card &card) {
-    SIZE_T size = GlobalSize(card.image);
+inline bool copyImage(HGLOBAL image, HWND clipboardOwner) {
+    SIZE_T size = GlobalSize(image);
+    if (!size) return false;
     HGLOBAL duplicate = GlobalAlloc(GMEM_MOVEABLE, size);
     if (!duplicate) return false;
-    const void *src = GlobalLock(card.image);
+    const void *src = GlobalLock(image);
     void *dst = GlobalLock(duplicate);
     if (src && dst) memcpy(dst, src, size);
     if (dst) GlobalUnlock(duplicate);
-    if (src) GlobalUnlock(card.image);
+    if (src) GlobalUnlock(image);
     bool success = false;
-    if (src && dst && OpenClipboard(card.window)) {
+    if (src && dst && OpenClipboard(clipboardOwner)) {
         success = EmptyClipboard() && SetClipboardData(CF_DIB, duplicate);
         CloseClipboard();
     }
     if (!success) GlobalFree(duplicate);
     return success;
 }
+inline bool copy(const Card &card) { return copyImage(card.image, card.window); }
 
 enum Action { Close, Pin, Edit, Upload, Copy, Save, Zoom, ActionCount };
 inline constexpr int cornerSize = 30;
@@ -991,15 +1004,76 @@ inline std::unique_ptr<Gdiplus::Bitmap> snapshotForDock(const Card &card, RECT b
     return preview;
 }
 
+inline void drawDockFlight(Card &card, RECT icon, float open) {
+    const float iconX = (icon.left + icon.right) / 2.f;
+    const float iconY = (icon.top + icon.bottom) / 2.f;
+    const RECT r = card.flightBounds;
+    const float bend = (1 - open) * open;
+    const float centerX = iconX + ((r.left + r.right) / 2.f - iconX) * open + 28 * bend;
+    const float centerY = iconY + ((r.top + r.bottom) / 2.f - iconY) * open - 20 * bend;
+    const float scale = 0.06f + 0.94f * open;
+    const int w = std::max(1L, std::lround((r.right - r.left) * scale));
+    const int h = std::max(1L, std::lround((r.bottom - r.top) * scale));
+    POINT destination{std::lround(centerX - w / 2.f), std::lround(centerY - h / 2.f)};
+    const BYTE opacity = BYTE(std::clamp(open * 3.0f, 0.0f, 1.0f) * 255);
+    render(card, nullptr, {0, 0, w, h}, &destination, opacity);
+    ShowWindow(card.window, SW_SHOWNOACTIVATE);
+}
+
+inline void stopIncomingDockFlight(Card &card) {
+    KillTimer(card.window, incomingDockTimer);
+    card.incomingToDock = false;
+    card.dockPreview.reset();
+    card.renderedSize = {};
+    hideCard(card);
+}
+
+inline void updateIncomingDockFlight(Card &card, ULONGLONG now) {
+    const auto found = docks.find(card.monitor);
+    const float t = std::min(1.f, float(now - card.motionStart) / dockFlightMs);
+    if (found == docks.end() || !found->second.collapsed || t >= 1.f) {
+        stopIncomingDockFlight(card);
+        return;
+    }
+    auto &dock = found->second;
+    RECT visible{};
+    if (!IntersectRect(&visible, &dock.controlBounds, &dock.anchor.work)) visible = dock.anchor.bounds;
+    drawDockFlight(card, visible, 1.f - t * t * t);
+    SetWindowPos(dock.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    raisePinnedCards();
+}
+
+inline void startIncomingDockFlight(Card &card, RECT origin) {
+    POINT center{};
+    if (IsRectEmpty(&origin)) {
+        if (!GetCursorPos(&center)) return;
+    } else {
+        center = {(origin.left + origin.right) / 2, (origin.top + origin.bottom) / 2};
+    }
+    const RECT work = workArea(card.monitor);
+    const SIZE size = fittedPreview(card.source, {0, 0, previewWidth, 220});
+    if (size.cx <= 0 || size.cy <= 0) return;
+    const LONG left = std::clamp(center.x - size.cx / 2, work.left, std::max(work.left, work.right - size.cx));
+    const LONG top = std::clamp(center.y - size.cy / 2, work.top, std::max(work.top, work.bottom - size.cy));
+    card.flightBounds = {left, top, left + size.cx, top + size.cy};
+    card.dockPreview = snapshotForDock(card, card.flightBounds);
+    if (!card.dockPreview) return;
+    if (!SetTimer(card.window, incomingDockTimer, USER_TIMER_MINIMUM, nullptr)) {
+        card.dockPreview.reset();
+        return;
+    }
+    card.incomingToDock = true;
+    card.motionStart = GetTickCount64();
+    updateIncomingDockFlight(card, card.motionStart);
+}
+
 inline void updateDockFlight(Dock &dock, ULONGLONG now) {
     const auto elapsed = now - dock.started;
     unsigned index = 0;
     bool flying = false;
     const RECT icon = dock.anchor.bounds;
-    const float iconX = (icon.left + icon.right) / 2.f;
-    const float iconY = (icon.top + icon.bottom) / 2.f;
     for (auto &card : cards) {
-        if (card->monitor != dock.monitor || !card->dockPreview) continue;
+        if (card->monitor != dock.monitor || !card->dockPreview || card->incomingToDock) continue;
         const auto delay = std::min(index++ * 24U, 144U);
         const float t = std::clamp((float(elapsed) - delay) / dockFlightMs, 0.f, 1.f);
         if (t >= 1) {
@@ -1011,17 +1085,7 @@ inline void updateDockFlight(Dock &dock, ULONGLONG now) {
         }
         flying = true;
         const float open = dock.collapsed ? 1 - t * t * t : float(motionProgress(Motion::Entering, t));
-        const RECT r = card->flightBounds;
-        const float bend = (1 - open) * open;
-        const float centerX = iconX + ((r.left + r.right) / 2.f - iconX) * open + 28 * bend;
-        const float centerY = iconY + ((r.top + r.bottom) / 2.f - iconY) * open - 20 * bend;
-        const float scale = 0.06f + 0.94f * open;
-        const int w = std::max(1L, std::lround((r.right - r.left) * scale));
-        const int h = std::max(1L, std::lround((r.bottom - r.top) * scale));
-        POINT destination{std::lround(centerX - w / 2.f), std::lround(centerY - h / 2.f)};
-        const BYTE opacity = BYTE(std::clamp(open * 3.0f, 0.0f, 1.0f) * 255);
-        render(*card, nullptr, {0, 0, w, h}, &destination, opacity);
-        ShowWindow(card->window, SW_SHOWNOACTIVATE);
+        drawDockFlight(*card, icon, open);
     }
     if (flying) {
         moveDockWindow(dock, icon);
@@ -1045,7 +1109,11 @@ inline void toggleDock(Dock &dock) {
     }
     KillTimer(dock.window, dockHoverTimer);
     dock.hovered = false;
-    if (!collapse) arrange(dock.monitor, true);
+    if (!collapse) {
+        for (auto &card : cards)
+            if (card->monitor == dock.monitor && card->incomingToDock) stopIncomingDockFlight(*card);
+        arrange(dock.monitor, true);
+    }
     dock.collapsed = collapse;
     dock.animating = true;
     dock.started = GetTickCount64();
@@ -1185,6 +1253,10 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT msg, WPARAM key, LPARAM value) 
     GetClientRect(wnd, &r);
     switch (msg) {
     case WM_TIMER:
+        if (key == incomingDockTimer) {
+            if (card->incomingToDock) updateIncomingDockFlight(*card, GetTickCount64());
+            return 0;
+        }
         if (key == pinDragTimer) {
             if (card->pinned && card->dragArmed) {
                 POINT cursor{};
@@ -1214,6 +1286,7 @@ inline LRESULT CALLBACK procedure(HWND wnd, UINT msg, WPARAM key, LPARAM value) 
             return 0;
         }
         if (card->motion == Motion::Entering && GetTickCount64() - card->motionStart >= enterMs) {
+            card->entryOrigin = {};
             KillTimer(wnd, motionTimer);
             card->motion = Motion::None;
         }
@@ -1388,7 +1461,7 @@ inline bool registerWindow(HINSTANCE app) {
     return RegisterClassW(&wc) != 0;
 }
 
-inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor) {
+inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor, RECT entryOrigin = {}) {
     auto card = std::make_shared<Card>();
     card->image = image;
     card->source = size;
@@ -1403,12 +1476,12 @@ inline bool show(HWND parent, HGLOBAL image, SIZE size, HMONITOR monitor) {
     cards.push_back(std::move(card));
     previewOffset[monitor] = 0;
     const auto dock = docks.find(monitor);
-    if (parent && (dock == docks.end() || (!dock->second.collapsed && !dock->second.animating)))
-        startMotion(*cards.back(), Motion::Entering);
-    if (parent && dock != docks.end() && dock->second.collapsed && !dock->second.animating)
-        toggleDock(dock->second);
-    else
-        arrange(monitor);
+    const bool collapsed = dock != docks.end() && dock->second.collapsed;
+    if (parent && (dock == docks.end() || (!dock->second.collapsed && !dock->second.animating)) &&
+        startMotion(*cards.back(), Motion::Entering))
+        cards.back()->entryOrigin = entryOrigin;
+    arrange(monitor);
+    if (parent && collapsed) startIncomingDockFlight(*cards.back(), entryOrigin);
     return true;
 }
 

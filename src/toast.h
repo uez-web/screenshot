@@ -13,7 +13,6 @@ constexpr floating_card::ShadowStyle shadowStyle{32, 30, 36, 15, 20};
 
 struct Item {
     HWND window{};
-    HWND anchor{};
     HMONITOR monitor{};
     RECT work{};
     SIZE size{};
@@ -47,8 +46,7 @@ inline float position(const Item &item, ULONGLONG now) {
 
 inline void advance(ULONGLONG now) {
     const auto expired = [now](const Item &item) {
-        return now >= item.start + enterMs + holdMs + leaveMs ||
-               (item.anchor && (!IsWindowVisible(item.anchor) || IsIconic(item.anchor)));
+        return now >= item.start + enterMs + holdMs + leaveMs;
     };
     for (auto &item : items)
         if (expired(item)) DestroyWindow(item.window);
@@ -59,7 +57,7 @@ inline void advance(ULONGLONG now) {
         if (now < item.start + enterMs + holdMs) {
             float target = margin;
             for (size_t newer = i + 1; newer < items.size(); ++newer)
-                if (items[newer].anchor == item.anchor && (item.anchor || items[newer].monitor == item.monitor) &&
+                if (items[newer].monitor == item.monitor &&
                     now < items[newer].start + enterMs + holdMs)
                     target += items[newer].size.cy + gap;
             if (target != item.targetY) {
@@ -68,18 +66,16 @@ inline void advance(ULONGLONG now) {
                 item.moved = now;
             }
         }
-        RECT area = item.work;
-        if (item.anchor) GetWindowRect(item.anchor, &area);
+        const RECT &area = item.work;
         const LONG inset = shadowStyle.inset;
         const POINT next{(area.left + area.right - item.size.cx) / 2 - inset,
                          area.top + std::lround(position(item, now)) - inset};
-        if (next.x != item.shown.x || next.y != item.shown.y || !EqualRect(&area, &item.work)) {
+        if (next.x != item.shown.x || next.y != item.shown.y) {
             const LONG w = item.size.cx + 2 * inset, h = item.size.cy + 2 * inset;
             const LONG top = std::clamp(area.top - next.y, 0L, h);
             const LONG bottom = std::clamp(area.bottom - next.y, top, h);
             if (HRGN clip = CreateRectRgn(0, top, w, bottom))
                 if (!SetWindowRgn(item.window, clip, FALSE)) DeleteObject(clip);
-            item.work = area;
             item.shown = next;
             SetWindowPos(item.window, nullptr, next.x, next.y, 0, 0,
                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
@@ -155,17 +151,15 @@ inline bool render(const Item &item, POINT at, int checkFrame) {
 
 inline void show(HWND source, const wchar_t *message, Kind kind = Kind::Info) {
     if (!message || !*message) return;
-    HWND anchor = applicationWindow && IsWindowVisible(applicationWindow) && !IsIconic(applicationWindow) ?
-                  applicationWindow : nullptr;
-    HWND reference = anchor ? anchor : source && IsWindowVisible(source) ? source : GetForegroundWindow();
+    const auto visible = [](HWND wnd) { return wnd && IsWindowVisible(wnd) && !IsIconic(wnd); };
+    HWND reference = visible(source) ? source : visible(applicationWindow) ? applicationWindow : GetForegroundWindow();
     POINT cursor{};
     GetCursorPos(&cursor);
     HMONITOR monitor = reference ? MonitorFromWindow(reference, MONITOR_DEFAULTTONEAREST) :
                                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return;
-    RECT area = info.rcWork;
-    if (anchor) GetWindowRect(anchor, &area);
+    const RECT area = info.rcWork;
     const HINSTANCE app = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
     wc.hInstance = app;
@@ -189,16 +183,16 @@ inline void show(HWND source, const wchar_t *message, Kind kind = Kind::Info) {
     }
     const SIZE size{std::clamp<LONG>(LONG(std::ceil(measured.Width)) + textLeft + textRight, textLeft + textRight + 1, maxWidth),
                     std::max(42L, LONG(std::ceil(measured.Height)) + 22)};
-    const DWORD style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-    HWND wnd = CreateWindowExW(style | (anchor ? 0 : WS_EX_TOPMOST), wc.lpszClassName, message,
-                               WS_POPUP, 0, 0, 0, 0, anchor, nullptr, app, nullptr);
+    const DWORD style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+    HWND wnd = CreateWindowExW(style, wc.lpszClassName, message,
+                               WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, app, nullptr);
     if (!wnd) return;
     const float entryY = float(-size.cy - shadowStyle.inset);
     const POINT start{(area.left + area.right - size.cx) / 2 - shadowStyle.inset,
                       area.top + LONG(entryY) - shadowStyle.inset};
     const auto now = GetTickCount64();
     try {
-        Item item{wnd, anchor, monitor, area, size, now, now, entryY, entryY, {start.x, start.y - 1}, kind, message};
+        Item item{wnd, monitor, area, size, now, now, entryY, entryY, {start.x, start.y - 1}, kind, message};
         if (!render(item, start, 0)) {
             DestroyWindow(wnd);
             return;
